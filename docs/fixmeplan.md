@@ -13,6 +13,11 @@ record the agreed discussion before feature implementation and link it from
 the implementation issues and pull requests. The behavior, APIs, budgets, and
 configuration examples below are proposed, not existing Sofka capabilities.
 
+Blocks 1-10 are the proposal to review. Appendices A-C are reference registries
+kept deliberately terse: they exist so coverage, authority, and outcomes can be
+audited row by row instead of reread as prose. A family that is not in Appendix A
+is not supported, and an operation that is not in Appendix B cannot be executed.
+
 ## Contents
 
 1. Product contract, automation target, and boundaries.
@@ -25,6 +30,10 @@ configuration examples below are proposed, not existing Sofka capabilities.
 8. TUI interaction, command grammar, configuration, and reports.
 9. Performance budgets, security properties, tests, and evaluation.
 10. Implementation sequence, worked incidents, delivery gates, and references.
+
+- Appendix A. Rule registry: supported diagnoses, evidence, and phase.
+- Appendix B. Recipe registry: reviewed operations, authority, and verification.
+- Appendix C. Outcome matrix: which rules may emit which session outcomes.
 
 ## Block 1 — Product contract, automation target, and boundaries
 
@@ -167,6 +176,12 @@ prepare an actionable handoff, and explicitly state what cannot be concluded.
 | `src/journal.rs`                         | Session action records                                  | Add separate plan/step/outcome records; current journal records starts            |
 | `src/plugins.rs`, `src/app/plugins.rs`   | Bounded tool execution and report display               | Reports are evidence, not authority to execute suggested commands                 |
 | `src/app/mod.rs`, `src/store.rs`         | Command registration, state, generation-tagged messages | Add an investigation state machine and stable finding selection                   |
+| `src/helm.rs`                            | Native release decode, history, values, manifests       | Release revisions are change evidence; no typed diff or provenance output yet     |
+| `src/app/gitops.rs`, `src/app/argocd.rs` | Native suspend/resume/reconcile patches with stashing   | Reconcile becomes a typed plan step with impact preview, not a menu action        |
+| `src/app/notify.rs`                      | Bounded per-object watch that outlives the current view | Verification needs the same mechanism with a plan-scoped lifetime                 |
+| `src/diagnostics.rs` `Op`                | Per-request timing and counts by operation class        | `Op::Write` counts access reviews; budget accounting needs a read-only class      |
+| `src/keymap.rs`                          | Named actions with per-context default bindings         | Add `Action::Fix`; no literal key may be hardcoded in a view                      |
+| `:pf` forwards in `src/app/actions.rs`   | Forward lifecycle, binding, and cleanup                 | Approved probes reuse it rather than owning a second forward implementation       |
 
 Keep `:explain` available as the lightweight deterministic explanation view.
 `:fix` adds an investigation lifecycle and remediation planning. Where reasoning
@@ -386,6 +401,96 @@ bounded results and requests a refresh. Context changes cancel all old-context
 collectors and invalidate approvals. During a submitted mutation, cancellation
 stops future steps but cannot unsend the current request. Preserve enough state
 to reconcile an unknown result and account for created helper resources.
+
+### 2.9 Event evidence semantics
+
+Nearly every correlation in this plan rests on events, so their contract is
+explicit rather than assumed.
+
+- Read events through discovery. `events.k8s.io/v1` and the legacy `core/v1`
+  representation differ in field names and in which of them a given control-plane
+  component populates. Normalize both into one evidence payload and record which
+  API produced it, because a missing field is a representation difference, not a
+  missing occurrence.
+- Associate an event with its subject by `involvedObject`/`regarding` UID, never
+  by name alone. A replaced Pod inherits the old name and none of its events.
+- Preserve `reportingController`/`reportingInstance`, `type`, `reason`, and
+  `action`. Component identity determines how much a message wording can be
+  trusted across versions.
+- Handle aggregation: a series carries a count and a last-observed time, and
+  one record can represent thousands of occurrences. Never treat `count` as one
+  event, and never infer a rate from the number of returned records.
+- Normalize event time from the fields the source actually sets: `eventTime`,
+  `firstTimestamp`, `lastTimestamp`, and the series' last observed time have
+  different meanings and any of them can be absent. Record which one was used.
+- Events expire. The default retention in a stock cluster is one hour, and
+  clusters routinely shorten it or drop events under load. Absence of an event
+  is therefore never evidence that a thing did not happen; emit an explicit
+  coverage gap naming the requested window and the oldest record actually seen.
+- Bound event collection by object, window, and count, and mark truncation. A
+  busy namespace can return more events than the entire rest of an investigation.
+
+### 2.10 Time, clocks, and ordering
+
+Use one time model across evidence, budgets, and verification.
+
+- Store every source timestamp as received, normalized to UTC, alongside the
+  local receipt time. Never overwrite one with the other.
+- Measure deadlines, stability windows, backoff, and cooldown on a monotonic
+  clock. A wall-clock jump, suspend/resume of the operator's laptop, or an NTP
+  step must not end a verification window early or extend it silently.
+- Treat the offset between Sofka, the API server, the nodes, and each provider
+  as unknown. Where two timestamps come from different sources, the comparison
+  carries an uncertainty note, and a difference smaller than the plausible skew
+  cannot establish ordering.
+- Prefer same-source ordering for causal claims: controller generations and
+  revisions, a single component's event series, or one provider's series.
+- Kubelet-reported container start/finish times, event times, and metric sample
+  times come from different clocks. `5.1` change ranking must not depend on
+  cross-source ordering within a few seconds.
+- Render relative ages in the view, but keep absolute UTC timestamps in evidence
+  and exports. A report read tomorrow must not say "2m ago".
+
+### 2.11 Finding ordering and replay determinism
+
+Findings are ordered by a documented, testable key rather than by rule
+registration order or map iteration:
+
+1. Blocking severity: whether the finding explains the selected symptom.
+2. Evidence strength, `observed` before `strong-inference` before `hypothesis`.
+3. Blast radius: affected identities within the current scope.
+4. Recency of the supporting evidence window.
+5. Stable `rule_id`, then affected identity, as the final tie-break.
+
+A score used for this ordering is a sorting device only; `2.4` still governs
+what may be claimed. Ranking never promotes a temporal correlation to a cause.
+
+The same evidence bundle must produce the same findings, in the same order, with
+the same rendered text. That requires ordered collections or explicit sorts on
+every output path, no `HashMap` iteration order in a rendered or exported result,
+no wall-clock or relative-time text inside a finding payload, no random IDs in
+comparable output, and stable pointer/excerpt references. Replay of an exported
+bundle is a supported regression test, and fixtures are compared byte for byte;
+nondeterminism shows up as a flaky test rather than as a visible defect.
+
+### 2.12 Incident identity and recurrence fingerprint
+
+Cooldown, change-rate limits, stop-after-failure, and recurring-problem
+escalation (`6.11`, `8.6`) all need an incident identity that outlives a Pod,
+a session, and the Sofka process. Without one they cannot be enforced.
+
+An incident fingerprint is derived from cluster identity, the controller-level
+subject rather than the replaceable Pod (workload UID where available, otherwise
+namespace plus controller kind/name), the rule ID, and a normalized failure
+signature such as the missing dependency name, exit reason, or port value.
+Volatile parts, Pod names/UIDs, event IDs, and timestamps, are deliberately
+excluded so a controller-created replacement is recognized as the same incident.
+
+Record first-seen, last-seen, occurrence count, and the outcome of any executed
+plan against that fingerprint in the operation store (`6.10`). A workload
+recreated under the same name with a different UID is a new incident; the same
+workload failing again ten minutes later is not. Fingerprints are local, contain
+no secret-derived values, and are not a cross-cluster incident identifier.
 
 ## Block 3 — Deterministic playbooks: workload, container, and scheduling failures
 
@@ -660,6 +765,194 @@ slowness risks split-brain controller execution. Provide a controller-owner hand
 Verification: the intended leader replica acquires the lease, transitions to Ready,
 and renews without contention across the stability window.
 
+### 3.12 `container.create.failure`
+
+`ImagePullBackOff` is not the only way a container fails before it runs, and the
+remaining reasons have different causes and different remedies. Separate them
+by the exact waiting reason on the exact container rather than by a generic
+"not starting" state:
+
+- `InvalidImageName`: the reference does not parse. This is a manifest defect,
+  not a registry or credential problem, and no pull was ever attempted.
+- `CreateContainerConfigError`: the kubelet could not assemble the container
+  configuration, typically a missing ConfigMap/Secret key, an unresolvable
+  environment reference, or an invalid volume projection. Delegate to `3.5`.
+- `CreateContainerError`: the runtime refused creation, for example a duplicate
+  name, an unsupported mount, a bad working directory, or a rejected
+  securityContext. Delegate securityContext rejections to `4.13`.
+- `RunContainerError`: creation succeeded and the process failed immediately,
+  commonly a missing entrypoint binary, a non-executable command, or a mount
+  the process cannot use. Distinguish it from a crash loop of a process that
+  did start.
+- `ErrImageNeverPull`: `imagePullPolicy: Never` with no local image. The remedy
+  is node image provenance, never a silent policy change.
+
+Gather the waiting reason and message per container, the matching kubelet
+events, the resolved command/args and mounts, and the runtime/OS of the node.
+Do not report a registry hypothesis for a reason that never reached the registry.
+
+Verification follows the delegated rule; for a manifest defect, the intended
+revision must produce a container that reaches Running, not merely a changed
+reason string.
+
+### 3.13 `container.init_sidecar.ordering`
+
+Targets: Pods with init containers, and clusters where init containers declare
+`restartPolicy: Always`, which makes them native sidecars that must reach
+readiness before later containers start.
+
+Gather the ordered init container list, each one's restart policy, state,
+restart count, and startup probe, plus the main containers' states and the Pod's
+overall phase. Feature support depends on the cluster version, so gate the
+sidecar interpretation on discovered capability rather than on the field alone.
+
+Separate these branches:
+
+- A classic init container running normally: later containers have not started
+  by design. Report expected sequencing with its elapsed time, not a fault.
+- A classic init container failing or looping: the Pod never progresses.
+  Delegate to the crash, configuration, or dependency rule at that container.
+- A native sidecar that starts but never becomes ready: every later container is
+  blocked on it. Name the sidecar, not the application container, as the blocker.
+- A sidecar that exits: its restart policy governs whether the Pod recovers or
+  the whole Pod is restarted; report the actual configured behavior.
+- A dependency deadlock: an init container waiting on a service whose backend is
+  this same Pod, or on a sidecar that starts later in the order. Show the cycle.
+
+Do not attribute a sidecar's failure to the application container merely because
+the application is the resource the operator selected. Remedies are source
+corrections to ordering, probes, or the dependency; removing an init container
+or a readiness requirement to make a Pod appear to start is not a repair.
+
+Verification: the blocking container reaches its intended terminal or ready
+state, later containers start in order, and the Pod reaches readiness.
+
+### 3.14 `workload.statefulset.ordinal_blocked`
+
+StatefulSet semantics differ enough from Deployments that `3.2` cannot cover
+them. Gather the update strategy and partition, `podManagementPolicy`, the
+ordered Pod list with per-ordinal state, the current/update revisions, the
+governing headless Service, and the `volumeClaimTemplates` with the PVCs those
+templates actually produced.
+
+Separate these branches:
+
+- Ordered blocking: with the default policy, one unhealthy ordinal stops every
+  later ordinal. Name the blocking ordinal and its own failure, and state that
+  the later Pods are waiting rather than broken.
+- Partitioned rollout: ordinals below the partition are not meant to update.
+  Explain the configuration before reporting a stalled rollout.
+- Missing or misnamed governing Service: stable network identity never resolves,
+  which surfaces as application connection failures rather than as a Pod fault.
+- Template drift: `volumeClaimTemplates` are immutable after creation, so a
+  changed template does not alter existing claims and can leave old and new
+  ordinals with different storage. Report the divergence explicitly; a
+  recreate-and-migrate procedure is out of scope for an automated remedy.
+- Per-ordinal storage failure: delegate to `4.6`/`4.7` with the specific claim,
+  not with the template.
+
+Remedies are source corrections and owner handoffs. Deleting a stuck ordinal to
+force recreation is an operator procedure with data consequences and no
+automatic recipe; forced deletion of a StatefulSet Pod can break the at-most-one
+guarantee the workload relies on.
+
+Verification: the blocking ordinal reaches Ready, subsequent ordinals proceed in
+order, and the intended revision reaches the intended ordinals under the
+configured partition.
+
+### 3.15 `pod.evicted` and `pod.preempted`
+
+A Pod that disappears is not always a crash. Gather the terminal Pod status and
+reason where the object still exists, the disruption/eviction events, the Pod's
+`priorityClassName` and resolved priority, its QoS class, its requests relative
+to usage where measurable, the node's pressure conditions, and the controller's
+replacement Pods.
+
+Separate these branches:
+
+- Node-pressure eviction: the kubelet reclaimed resources. QoS class and the
+  gap between requests and actual usage determine selection order, so a
+  `BestEffort` or over-consuming container is evicted first. Delegate node
+  pressure itself to `4.8`.
+- Preemption: the scheduler removed a lower-priority Pod to place a higher one.
+  Name the preemptor when the evidence identifies it. This is the cluster
+  working as configured, and the remedy is priority/capacity policy, not a
+  workload repair.
+- API-initiated eviction: a drain, descheduler, autoscaler consolidation, or
+  another controller called the eviction API. Identify the requester where the
+  event records it, and check disruption budgets.
+- Unmanaged Pod loss: a Pod with no controller is not recreated. Say so plainly
+  rather than reporting a rollout problem.
+
+Evicted Pod objects are garbage collected, so absence is expected and the
+replacement Pod's own state is the live evidence. Remedies are reviewed
+requests/limits changes, priority or capacity policy handoffs, and disruption
+budget review. Raising a Pod's priority to win preemption shifts the failure
+onto another workload and is never an automatic remedy.
+
+Verification: replacements schedule and stay running across the stability
+window with no repeated eviction signature for the same fingerprint (`2.12`).
+
+### 3.16 `container.termination.graceful`
+
+Termination behavior explains incidents that look like unrelated request errors
+during every rollout. Gather `terminationGracePeriodSeconds`, preStop hooks,
+the observed interval between deletion timestamp and container finish, the exit
+reason (including signal-derived exit codes), readiness state during shutdown,
+and the endpoint removal timing for Services that selected the Pod.
+
+Separate these branches:
+
+- Clean shutdown within the grace period: expected, even with a nonzero exit.
+- Grace period exhausted and the container killed: the process ignores or
+  outlives SIGTERM. Report the observed shutdown duration against the configured
+  period; this is an application behavior finding, not a Kubernetes fault.
+- A preStop hook that fails, hangs, or consumes the entire period.
+- Traffic during shutdown: endpoint removal and container termination are
+  concurrent, so in-flight requests can fail even when the Pod terminates
+  correctly. Present this as a known race with a source-level remedy rather than
+  as endpoint controller breakage.
+
+Remedies are source changes to the grace period, hook, or signal handling with
+known application intent. Increasing the grace period to hide a process that
+ignores SIGTERM is mitigation, and shortening it to speed a rollout risks data
+loss.
+
+Verification: shutdown completes within the configured period, no kill-on-timeout
+signature recurs, and the application error signal during rollout improves where
+it is measurable.
+
+### 3.17 `workload.symptom.unexplained`
+
+The operator reports a problem and every Kubernetes signal is healthy. This is a
+supported outcome with a deterministic path, not only an AI escalation, and it
+must be reachable without any provider or model configured.
+
+Trigger: a `symptom=` argument, or an investigation whose rules all pass. Gather
+the same evidence any healthy-path investigation collects, plus the checks that
+distinguish "healthy object" from "healthy application": recent revision and
+configuration changes within the symptom window (`5.1`), restart and termination
+history that has since stabilized, endpoint and readiness transitions inside the
+window, recent evictions or node events for the affected identities, and
+configured application signals where they exist.
+
+Report a `healthy` Kubernetes state and an explicitly unexplained application
+symptom together. Never collapse the two: "all Pods are Ready" is not an answer
+to "requests are failing". The output states what was checked and passed, which
+application-level evidence is unavailable and why, the most recent change that
+overlaps the symptom window with its correlation strength, and the next check
+that would distinguish the remaining candidates, including the ones needing
+access Sofka does not have.
+
+Remedies: none. The deliverable is a handoff (`5.7`) with the symptom, window,
+ruled-out infrastructure causes, and the exact unanswered question. If AI is
+configured, this is the canonical `application-semantics` escalation, and the
+deterministic report above is what it starts from.
+
+Verification: not applicable. An investigation that ends here is `diagnosed` only
+in the sense of ruling out infrastructure; the session outcome is `inconclusive`
+unless an application check is configured and passes.
+
 ## Block 4 — Deterministic playbooks: networking, storage, nodes, and platform failures
 
 ### 4.1 `network.service.backends`
@@ -903,13 +1196,139 @@ deterministic health evaluation across conformant custom resources without hardc
 per-CRD logic. Report `unsupported-controller-semantics` for stronger claims only when
 conditions lack standard schema or exhibit ambiguous custom states.
 
+### 4.13 `platform.admission.pod_security`
+
+Pod Security admission and securityContext rejection are common enough, and
+specific enough, to separate from the general admission rule in `4.10`.
+
+Gather the namespace's `pod-security.kubernetes.io/enforce`, `audit`, and `warn`
+labels with their versions, the rejection message from the controller or Pod
+creation error, the workload's pod- and container-level securityContext, the
+service account, and any related policy CRDs the cluster actually exposes.
+
+Distinguish:
+
+- Enforce-level rejection at admission: no Pod is created, so the symptom appears
+  on the controller, not on a Pod. Name the failing field and the level it
+  violates (`baseline` or `restricted`), and report `audit`/`warn` levels as
+  separate, non-blocking configuration.
+- Runtime rejection after admission: `runAsNonRoot` with an image whose user
+  resolves to root, an unwritable `readOnlyRootFilesystem`, a failing fsGroup or
+  volume ownership change, or a seccomp/AppArmor profile the node lacks.
+  These surface as `CreateContainerError` (`3.12`) or as an immediate exit.
+- Third-party policy engines: report their identity and decision as attributed
+  evidence. Their semantics are not Pod Security semantics.
+
+Remedies are source changes that satisfy the enforced level with known
+application intent: a non-root user the image supports, a dropped capability the
+process does not need, a writable volume for a path the process writes.
+Lowering a namespace's enforce level, deleting a policy binding, or adding a
+privileged exemption is never an automatic remedy; it is a security decision
+with a named owner.
+
+Verification: the intended revision is admitted, containers start, and no
+audit/warn signal for the same field remains. A Pod that starts because
+enforcement was weakened is not a recovered incident.
+
+### 4.14 `platform.api.removed_version`
+
+After a cluster upgrade, a workload can fail because its manifest or its
+controller targets an API version the server no longer serves. Nothing in the
+running object's own status explains it, so it needs its own rule.
+
+Gather the discovery document for the relevant groups, the server version, the
+failing request's group/version/resource, and, where the failure is a controller's
+rather than an operator's, that controller's version and the resources it
+reconciles. Distinguish removed (no longer served), deprecated but served, and
+never present because the CRD or API server feature is absent.
+
+Report the exact group/version, its replacement where discovery shows one, and
+the owner that must change: a source manifest, a Helm chart or Kustomize base,
+or a controller that needs an upgrade. Deprecation warnings the API server
+returns are attributed evidence and belong in the finding, not in a log line.
+
+Discovery failure is not removal (`2.7`). A group that cannot be listed produces
+a capability gap, never a removed-API finding.
+
+Remedies are source or controller upgrades prepared through `5.3`. Sofka does
+not rewrite manifests to a new API version automatically; conversion is rarely a
+field rename and the semantics can differ.
+
+Verification: the intended object is accepted at the served version and its
+controller reconciles it. A successful apply is not proof the converted spec is
+semantically equivalent.
+
+### 4.15 `mesh.sidecar.injection`
+
+In a meshed cluster, an uninjected or unhealthy proxy is a frequent cause of
+symptoms that `4.1` and `3.8` would otherwise attribute to the application.
+Detect the mesh through discovery and its own resources; never assume one.
+
+Gather the injection configuration actually in effect (namespace and workload
+labels/annotations, the injecting webhook and its failure policy), the Pod's
+container list including the proxy, the proxy's readiness and startup ordering
+relative to the application, and mesh policy objects that apply to the workload.
+
+Separate these branches:
+
+- Not injected: the webhook did not run, was unavailable at Pod creation, or the
+  labels do not select this workload. A Pod created while the webhook was down
+  stays uninjected for its whole life; recreation is what applies injection,
+  which is why an apparently identical replica set can behave differently.
+- Proxy unready: the application is blocked or unreachable behind a proxy that
+  never became ready. Name the proxy, not the application.
+- Startup ordering: the application starts before the proxy is ready and its
+  outbound calls fail during that window unless the mesh is configured to hold
+  the application. Report the configured behavior and the observed window.
+- Policy denial: mesh authorization or peer-authentication rules reject traffic
+  that Kubernetes NetworkPolicy would allow. `4.3` cannot see these; report
+  `partially-evaluated` there and carry the mesh decision here.
+- Port/protocol handling: a port the mesh treats differently than the
+  application expects, or traffic that bypasses the proxy entirely.
+
+Remedies are source or mesh-policy changes with a named owner. Removing
+injection or disabling a policy to restore traffic is a security change, not a
+repair. Verification includes the proxy reaching readiness and the application
+signal recovering, because either alone can be misleading.
+
+### 4.16 `node.capacity.autoscaler`
+
+`3.3` stops at "no node fits". Whether capacity is coming, and why it is not,
+lives in the autoscaler, and the answer is a different remedy for the operator.
+
+Detect the provisioner through discovery and its own resources rather than
+assuming a vendor. For the cluster autoscaler, read its published status where
+it is exposed and the scale-up/scale-down events it records for the pending Pod.
+For Karpenter-style provisioners, read the NodePool/NodeClass and NodeClaim
+objects, their conditions, and the launch or registration failures recorded on
+them.
+
+Distinguish: no provisioner installed; a provisioner that considered the Pod and
+found no compatible pool; a pool at its configured limit; a provider quota,
+capacity, or instance-type failure; a node that was created but never registered
+or never became Ready; and consolidation or disruption activity that is removing
+capacity while the Pod waits. Report the time the Pod has been pending against
+the provisioner's own observed cycle, so "capacity is being provisioned" is
+distinguishable from "nothing is going to happen".
+
+Remedies are capacity and policy handoffs with the exact constraint that
+excluded every pool, plus the reviewed workload-side option where one exists.
+Sofka does not raise a provisioner limit, edit a node pool, or change a cloud
+quota. Where the workload's own constraints are the exclusion, prepare a source
+proposal only with known intent, never by relaxing a constraint that was
+deliberate.
+
+Verification: a node matching the constraints registers Ready, the intended Pod
+schedules on it, and startup proceeds. A created node is not a scheduled Pod.
+
 ## Block 5 — Change correlation, GitOps, observability, and external integrations
 
 ### 5.1 Change analysis without pretending correlation is causation
 
 Build a timeline from only available sources: current object generations,
 ReplicaSets/controller revisions, Sofka's session timeline, operator actions,
-GitOps revisions, provider deployment events, and approved CI history.
+GitOps revisions, Helm release revisions (`5.8`), provider deployment events,
+and approved CI history.
 Store source timestamps and collection times independently; clock skew and
 unknown historical coverage are explicit evidence limitations.
 
@@ -960,7 +1379,9 @@ and [Argo CD automatic sync behavior](https://argo-cd.readthedocs.io/en/stable/u
 1. Resolve the repository and immutable base revision through an explicitly
    configured integration. Do not trust a workload annotation as a fetch URL.
 2. Identify whether the object is raw YAML, Kustomize output, Helm output, an
-   operator-generated child, or a multi-source composition.
+   operator-generated child, or a multi-source composition. For a Helm-rendered
+   object, `5.8` resolves the release, revision, and supplied values first; the
+   editable source is the chart input, not the rendered manifest.
 3. Locate the actual source value and record mapping confidence. A generated
    manifest is not automatically an editable source file.
 4. Prepare the smallest source diff and a rendered desired-object comparison.
@@ -1062,6 +1483,43 @@ An optional issue/incident integration can publish a reviewed handoff. Sending
 messages, creating incidents, or paging a team is a separate external action;
 it is not implied by opening `:fix` or enabling AI analysis.
 
+### 5.8 Helm release history as change evidence
+
+Sofka already decodes Helm's release storage natively: one row per release, the
+full revision history, each revision's supplied values, its rendered manifest,
+and its notes, without a `helm` binary and without an external API. For change
+correlation this is the strongest source available in a Helm-managed cluster,
+and it is local to the same cluster the investigation is already reading.
+
+Resolve the owning release from the standard release metadata on the object
+(`app.kubernetes.io/managed-by`, release name and namespace annotations), then
+confirm it by finding that object in the release's own rendered manifest. A
+matching label alone is `controller-resolved` at best; presence in the rendered
+manifest is what makes it `source-resolved` for the release.
+
+From the resolved release, produce typed change candidates in the `5.1` shape:
+
+- The deployed revision, its chart name and version, its status, and the time it
+  was last deployed, against the revision that preceded it.
+- The values diff between two revisions, structurally rather than as text.
+- The rendered-manifest diff restricted to the failing object and the objects it
+  depends on, not the whole release.
+- Whether the current failure window starts after the most recent revision, with
+  the clock caveats in `2.10`.
+
+A release revision is not an audit trail of the cluster. A live edit, another
+controller, or a Flux HelmRelease reconcile can change an object without a new
+Helm revision, and a failed upgrade can leave a release whose recorded revision
+never fully applied. Report the release's own status alongside the diff.
+
+Where a HelmRelease resource manages the release, ownership belongs to the Flux
+controller (`5.2`) and the remedy is the HelmRelease source, not a direct Helm
+operation. Rollback exists in Sofka today as an operator action that shells out
+to the `helm` binary; it is not a `:fix` recipe. Exposing it later needs a typed
+recipe with chart-version, values, and hook consequences in the preview, a
+verified absence of a competing controller, and its own verification, because a
+rollback re-runs hooks and can move data as well as manifests.
+
 ## Block 6 — Remediation planning, authority, execution, verification, and recovery
 
 ### 6.1 The boundary between a suggestion and an operation
@@ -1080,10 +1538,15 @@ Initial typed operation variants:
 - `RequestRolloutRestart`: one controller of a supported type, with evidence and
   availability checks; a mitigation, not a universal root-cause repair.
 - `RequestReconcile`: a version-specific controller API/annotation operation
-  with its actual potential changes included in the impact preview.
+  with its actual potential changes included in the impact preview. Reuse the
+  existing native Flux and Argo CD controls as the transport rather than adding
+  a second patch path; `:fix` contributes the typed plan, impact preview,
+  approval binding, and verification those menu actions do not carry.
 - `SourceChangeProposal`: a rendered local diff or separately authorized
   repository action, with base revision and verified source mapping.
-- `RunApprovedProbe`: a predefined probe with exact source/destination and budgets.
+- `RunApprovedProbe`: a predefined probe with exact source/destination and
+  budgets. A probe needing a forward reuses the existing `:pf` forward lifecycle,
+  binding behavior, and cleanup instead of owning a second implementation.
 - `CollectAdditionalEvidence`: an approved collector request, never an implicit
   grant to expand privileges or scope.
 
@@ -1299,11 +1762,47 @@ Policy-authorized automation should perform the same preview construction,
 preflight, audit, and verification internally. It records which policy authorized
 the action and displays the operation immediately. Deny rules and readonly still win.
 
+Policy resolution fails closed. A rule naming a recipe that does not exist in
+this build, a recipe version that has been removed, or a scope that cannot be
+resolved authorizes nothing; it produces a visible configuration warning naming
+the rule, and the affected findings stay assisted. A policy never widens by
+falling back to a nearby recipe or a newer version of the named one.
+
 Stop automated execution after one failed or uncertain mutation by default.
 Repeated incidents within cooldown create a recurring-problem handoff instead
 of a repair loop. Never retry an ineffective repair just to increase an automation
 coverage metric. AI-originated plans initially remain assisted even when a matching
 deterministic recipe could otherwise be policy-authorized.
+
+### 6.12 Verification outside the investigation view
+
+A verification window runs to five minutes by default and a recipe may declare
+longer. Operators will not sit on one screen for it, and `2.8`'s rule that
+leaving cancels collection must not cancel the verification of a change that has
+already been submitted. The two lifetimes are separate.
+
+- Investigation collection is view-scoped and cancels on exit, as in `2.8`.
+- Verification of a submitted plan is plan-scoped. It survives navigation to
+  another view, another resource, and another namespace, and it ends only at a
+  terminal outcome, its deadline, explicit cancellation, a context change, or
+  session end.
+- Sofka already has the mechanism: `:notify` runs a bounded single-object watch
+  that keeps firing regardless of the open view. Verification reuses that
+  machinery with a plan-scoped lifetime and the verification budget from `9.2`,
+  rather than a second background watcher with its own rules.
+
+While verification runs, the operator sees a persistent, non-modal indicator
+naming the plan and its remaining window, reachable with `:fix verify <plan-id>`
+from anywhere. A terminal outcome announces itself once through the existing
+notification path: recovered, mitigated, failed, or inconclusive, with the plan
+ID. An outcome is never announced as recovered from a partial observation.
+
+Context change cancels verification and records the outcome as inconclusive with
+the reason, because the target's identity can no longer be confirmed (`2.2`).
+Session end before a terminal outcome leaves the operation record in its last
+known state for `6.10`'s restart path; it never upgrades to success by default.
+Exactly one mutating plan per process (`6.6`) means at most one verification is
+active, so this introduces no new concurrency.
 
 ## Block 7 — AI API integration, evidence disclosure, and constrained tool use
 
@@ -1561,6 +2060,35 @@ negative cases, define its applicability/limits, and measure on held-out cases.
 This is how the deterministic coverage target can improve without granting the
 model increasing execution privileges.
 
+### 7.11 Durable disclosure record and cumulative spend
+
+Block 7's budgets are per session, and its accounting lives in the session and
+its report. Both need a durable counterpart: a disclosure that only ever existed
+in a closed session cannot be reviewed afterwards, and per-session ceilings place
+no bound at all on fifty sessions in a day.
+
+Record every outgoing request locally, before it is sent, as an append-only
+entry containing timestamp, session ID, cluster identity, destination origin,
+adapter, model ID, prompt version, evidence revision, disclosure categories, the
+payload digest, byte and token counts, and the approval that authorized it,
+policy rule or manual. After the response, append its outcome, usage as reported
+or estimated, and whether tool rounds followed. The record contains digests and
+counts, never the payload itself, and never a credential.
+
+If that record cannot be written, no request is sent. This mirrors `6.10`:
+disclosure without a record is the same class of problem as mutation without
+one. `:fix history` exposes the log, retention follows `[fix.history]`, and
+deleting it is an explicit operator action whose failure is visible.
+
+Cumulative ceilings live alongside the record in the state directory and apply
+across sessions within a rolling window: requests per day, input and output
+tokens per day, and bytes per day, each per configured provider. Reaching one
+disables further AI calls for the window with a clear message and leaves
+deterministic diagnosis untouched. Ceilings are counted from the durable record,
+so restarting Sofka does not reset them. As in `7.9`, these are hard technical
+ceilings; without a verified price configuration they are not a spending cap and
+must not be described as one.
+
 ## Block 8 — TUI interaction, command grammar, configuration, and reports
 
 ### 8.1 Command grammar
@@ -1662,9 +2190,13 @@ of low-level API requests.
 - Esc/back cancels collection and returns to the prior view; submitted mutation
   outcomes stay recorded and visible through the operation lifecycle.
 
-From `:explain` (`X`), pressing `f` or selecting an unresolved diagnostic gap
+From `:explain` (`X`), a dedicated action or an unresolved diagnostic gap
 transitions directly into `:fix` on the same resource, reusing cached observations
-and avoiding retyping in the command palette.
+and avoiding retyping in the command palette. Register it as a named `Action::Fix`
+in the keymap with per-context default bindings; no view hardcodes a literal key,
+because bindings are user-configurable and `f` already means `Action::PortForward`
+in the table context. Document the defaults in `docs/keys.md` and
+`docs/keybindings.md` with the rest of the keymap.
 
 Use stable finding/evidence IDs to preserve selection as results stream in.
 If the selected finding disappears or its resource is replaced, visibly clear
@@ -1701,7 +2233,6 @@ max_provider_queries = 8
 max_active_probes = 0
 include_logs = true               # local collection; not AI disclosure
 include_metrics = true
-include_secrets = false
 
 [fix.history]
 enabled = false                  # diagnostic history; operation records separate
@@ -1737,6 +2268,10 @@ max_request_bytes = 131072
 max_request_bytes_total = 262144
 max_response_bytes = 65536
 max_response_bytes_total = 196608
+max_requests_per_day = 50        # cumulative across sessions, from 7.11
+max_input_tokens_per_day = 200000
+max_output_tokens_per_day = 50000
+record_disclosures = true        # required; without a record, no request is sent
 allowed_evidence = ["status", "conditions", "relationships", "findings"]
 allow_tool_reads = false
 include_logs = false
@@ -1755,9 +2290,11 @@ they do not designate a promised provider protocol. Implementations may defer
 validating an unused provider slot while AI is off, but enabling AI with missing
 or invalid endpoint/model/credentials fails with a clear configuration error.
 
-`include_secrets = false` is a hard baseline boundary, not an invitation to enable
-bulk Secret dumping with `true`. Initially reject `true`; later targeted
-secret-derived checks require a separate design and explicit field contracts.
+There is deliberately no `include_secrets` key. A setting whose only accepted
+value is its default is a trap: it advertises a capability that does not exist
+and invites a later patch to start honoring `true`. Secret payloads are never
+collected into an investigation (`3.5`), and a targeted secret-derived check
+would need its own design, its own explicit field contract, and its own name.
 
 Resolve per-context/per-cluster settings through Sofka's existing loader. Display
 the effective source of each policy in `:config`. CLI readonly wins. Configuration
@@ -1824,13 +2361,87 @@ session, resolve the target again, and re-run collection/preflight.
 
 When implementing, update `docs/keys.md`, `docs/keybindings.md` as applicable,
 `docs/features.md`, `docs/configuration.md`, `docs/safety.md`, `docs/providers.md`,
-the `?` help text in `src/ui.rs`, and `docs/architecture.md` alongside behavior.
+`docs/views.md`, `docs/debugging.md`, `docs/plugins.md` where plugin reports feed
+evidence, the README feature list, the `?` help text in `src/ui.rs`, and
+`docs/architecture.md` alongside behavior. The repository's own sync rules apply:
+a new key or built-in command lands with its rows in `docs/keys.md`, the `?` help
+text, and `docs/features.md`; a new drill target keeps the `enter` match in
+`src/app/navigation.rs` and `views::BUILTIN_DRILLS` in step; a new configuration
+field lands with `docs/configuration.md`.
 Add a dedicated user guide for `:fix` with examples, evidence-strength meanings,
 AI disclosure, approval semantics, failure outcomes, and troubleshooting.
 
 Do not bump the Sofka release version in a feature PR. Keep this design document
 as the engineering plan until the user guide exists; mark implemented phases
 and changed decisions with links instead of presenting the whole proposal as shipped.
+
+### 8.9 Namespace and context triage
+
+`:fix namespace` and `:fix context` appear in the grammar above as later phases.
+Neither ships until the behavior below is specified and tested, because both
+invert the fan-out assumption every budget in this plan is built on: instead of
+one target and its dependencies, they start from many symptoms.
+
+Namespace triage:
+
+1. Enumerate candidate symptoms from data the session already has or can read
+   within one bounded pass: workload conditions, Pod phases and waiting reasons,
+   unbound claims, Services with no ready backends, and recent warning events.
+   One pass, one budget; no per-object investigation during enumeration.
+2. Group symptoms into incident candidates using `2.5`'s edges and `2.12`'s
+   fingerprints: shared owner, shared node, shared dependency, shared failure
+   signature within one window. A group keeps its individual members visible.
+3. Rank groups by affected identities, severity, and whether a deterministic
+   rule can already explain them. Ranking orders attention; it does not claim
+   that the top group caused the others.
+4. Show the ranked groups and stop. Drilling into one group starts an ordinary
+   single-target investigation with its own full budget; triage never runs every
+   playbook against every object in the namespace.
+
+Triage has its own smaller budget, separate from the investigation budget it may
+later hand off to: an object ceiling, a request ceiling, one events pass, and no
+log or provider collection at all. Exceeding any of them truncates with a
+visible coverage gap naming what was not examined. Triage produces no plans and
+no recipes; it is a router.
+
+Context triage is narrower still: control-plane reachability, discovery health,
+API-group availability, the authorization capability matrix from `4.9`, and
+cluster-scoped component symptoms Sofka is permitted to see. It never enumerates
+namespaces, and on a large cluster it must complete within the standard profile
+deadline or report what it could not reach.
+
+Neither form is a cluster scan, and neither may be reached implicitly: a bare
+`:fix` with no selection explains how to choose a target (`8.1`) rather than
+widening to the namespace.
+
+### 8.10 Headless investigation and the corpus runner
+
+Every acceptance gate in Block 9 and every measurement in `9.11` assumes a way
+to run investigations without a terminal. Sofka already exposes headless entry
+points, `--check`, `--snapshot`, and `sofka info`, and the plan needs one more.
+
+`sofka fix <target> --report <path>` runs one investigation to completion with
+no TUI and writes the `8.7` JSON bundle. It is read-only by construction:
+`--report` accepts no approval, cannot execute a plan, and cannot enable AI
+implicitly. Exit status distinguishes the `1.4` outcomes so CI can act on them.
+The same code path serves three purposes and must not fork into three:
+
+- The corpus runner: replay a fixture directory through the real engine and
+  compare findings against expected facts, admissible diagnoses, and forbidden
+  conclusions. `2.11`'s determinism rules are what make the comparison exact.
+- Regression testing: a stored bundle plus its expected report is a fixture, and
+  `:fix replay` and the headless runner produce identical results from it.
+- An operator's own bug report: one command that captures what `:fix` saw,
+  already redacted, without asking them to reproduce a terminal session.
+
+Fixtures live beside the existing `tests/fixtures` tree with the conventions
+agreed in Phase 0. Default `cargo test` runs the corpus from recorded evidence
+with no cluster and no provider; the real-cluster matrix in `9.10` is a separate,
+explicitly selected run.
+
+Rendering the Fix view headlessly through the existing `--snapshot` path covers
+layout regressions at several widths without a TTY, which is how `9.8`'s narrow
+terminal and wrapping cases stay cheap to test.
 
 ## Block 9 — Performance budgets, security properties, tests, and evaluation
 
@@ -1886,6 +2497,34 @@ prefer an appropriately bounded watch when available. These allowances are not
 available to the diagnosis scheduler for extending a scan. Exhausted verification
 budget yields an inconclusive outcome rather than a larger hidden allowance.
 
+An investigation is not alone on the connection. Sofka's table refresh, open
+watches, metrics polls, and any running port-forward share one client, one API
+server, and one server-side rate limit, and a burst of diagnostic reads can
+starve the foreground the operator is still using. The budget owner therefore
+reserves headroom for the session's existing traffic rather than assuming the
+whole client is available: investigation concurrency is capped below the client's
+total, foreground refresh and watch re-establishment take priority over
+lower-value collection, and observed throttling reduces investigation
+concurrency before it reduces the rest of the session. Reuse the existing
+per-request timing and counters in `src/diagnostics.rs` rather than adding a
+parallel accounting path, so `sofka info` keeps showing one truthful picture of
+what the process asked of the API server.
+
+That instrumentation needs one correction before it can back these budgets: its
+write class currently counts subject access reviews alongside real mutations.
+`:fix` issues access reviews routinely during preflight and capability discovery
+(`2.7`, `4.9`), so they need a read-only class of their own. Otherwise a passive
+investigation reports writes it never made, and the mutation counters that
+`6.10`'s records and the safety tests depend on stop meaning anything.
+
+Budgets are also per process, not only per session. Several investigations can
+exist at once across workspaces, and their session budgets do not compose into a
+safe total by themselves. A process-wide ceiling on concurrent collectors,
+in-flight requests, retained evidence bytes, and worker threads applies above
+them; a new session that would exceed it starts in a queued state with a visible
+reason instead of quietly degrading every other view. `6.6` already limits
+mutation to one plan per process, and `6.12` to one verification.
+
 Keep compilation/regex work cached and rule evaluation incremental. Move expensive
 pure analysis or JSON normalization off the event-loop thread with explicit
 worker concurrency and cancellation checkpoints. A timed-out blocking task must
@@ -1929,6 +2568,16 @@ destination constraints for any later redirect support, DNS changes, and proxy
 mode. Block unsolicited link-local metadata endpoints and unapproved local files,
 Unix sockets, URL schemes, and ports. An explicitly configured local AI gateway
 can be allowed without granting arbitrary loopback/network access to model tools.
+
+Both the provider and AI transports must work where Sofka is actually run:
+behind a corporate proxy, and against endpoints whose certificates chain to a
+private CA. Honor the standard proxy environment variables and the configured
+no-proxy exclusions, and support an explicitly configured CA bundle per provider.
+Neither is an invitation to relax verification: there is no setting that skips
+certificate validation, a proxy does not change the destination-origin
+restrictions above, and proxy credentials are provider credentials, not
+Kubernetes ones. In an air-gapped cluster with no configured provider, every AI
+and provider path stays inert and deterministic diagnosis is unaffected.
 
 Kubernetes credentials belong only to the Kubernetes client and approved API-server
 proxy requests. Provider credentials belong only to their configured provider.
@@ -2062,6 +2711,12 @@ Stage scenarios progressively:
 | Missing secret with external generator     | Identifies failing ExternalSecret condition as cause    |
 | Stale leader election lease lockout        | Identifies dead holder UID and avoids unsafe deletion   |
 | Rolling restart blocked by PDB             | Halts execution when disruptionsAllowed is zero         |
+| Pod Security enforce rejection             | Names the violated field and level, not a pull error    |
+| Native sidecar never ready                 | Blames the sidecar, not the application container       |
+| Preempted by higher priority               | Reports preemption and capacity, not a workload defect  |
+| Uninjected mesh proxy after webhook outage | Identifies missing injection as the cause of the 503s   |
+| Removed API version after upgrade          | Names group/version and owner; no automatic conversion  |
+| Healthy cluster, failing application       | Reports unexplained symptom without inventing a cause   |
 | Read-limited service account               | Useful partial result with explicit denied checks       |
 | Concurrent operator edit                   | Conflict handling without overwriting the edit          |
 | Restarted/disconnected Sofka               | Reconciliation of submitted operations; no blind replay |
@@ -2104,6 +2759,40 @@ unnecessary tool calls, disclosure correctness, and time/cost versus determinist
 analysis plus human handoff. Do not evaluate AI solely by whether its answer
 sounds persuasive or repeats the expected diagnosis text.
 
+### 9.12 Required cluster access and degraded operation
+
+`4.9` explains how a denial is handled. Operators also need the other half:
+what to grant. Publish the union of every collector's verbs as a copy-pasteable
+read-only ClusterRole, generated from the collector declarations in `2.7` rather
+than maintained by hand, so it cannot drift from what the code requests.
+
+Document it in three tiers, because most operators will grant only the first:
+
+| Tier            | Grants                                                     | Without it                                             |
+| --------------- | ---------------------------------------------------------- | ------------------------------------------------------ |
+| Core diagnosis  | get/list on workloads, Pods, events, and referenced config | `:fix` cannot run                                      |
+| Full diagnosis  | Adds nodes, storage, endpoints, policy, admission objects  | Named checks report capability gaps instead of results |
+| Assisted repair | Adds the specific verbs each enabled recipe declares       | Investigation and preview work; execution is blocked   |
+
+Each rule in Appendix A names the tier it needs. A missing verb degrades one
+family into an explicit gap, never into a wrong conclusion and never into a
+silently skipped check: a session that could not read Nodes says so in its
+coverage line, its findings, and its exported report.
+
+Keep the published role minimal and namespace-scopeable. Secrets need care:
+Kubernetes authorizes the verb, not the representation, so the metadata-only
+existence check in `3.5` still requires `get` on Secrets, which is the same
+grant that permits reading their values. No tier includes it. `3.5` works from
+references and failure events and reports a capability gap instead, and no
+collector requests a Secret's data whatever the identity is allowed to read.
+The role grants no `create` on subresources such as exec, attach, or
+port-forward, because those are the separate D1 capabilities in `6.3`.
+
+State the trust boundary plainly alongside it: this role bounds what Sofka can
+do with the operator's identity, and Sofka's own policy bounds it further, but
+neither is a substitute for RBAC on the cluster and neither constrains what that
+operator can do with `kubectl`.
+
 ## Block 10 — Implementation sequence, worked incidents, delivery gates, and references
 
 ### 10.1 Delivery principle
@@ -2129,6 +2818,10 @@ Dependencies: none; this plan is the input to the discussion.
       API cost, and limits for matched scenarios.
 - [ ] Establish sanitized fixture conventions with expected facts, diagnoses,
       forbidden actions, and verification oracles.
+- [ ] Agree the headless investigation entry point from `8.10` as the single
+      harness for fixtures, corpus runs, regression tests, and bug reports.
+- [ ] Seed Appendices A and B with the first-release rows; a family absent from
+      Appendix A is not claimed as supported at any later phase.
 - [ ] Record startup/RSS/release-size baselines per supported platform.
 - [ ] Agree that default `:fix` is passive, AI is off, and production repair
       remains assisted until recipe-specific gates are met.
@@ -2175,7 +2868,9 @@ read the supporting evidence, and leave without leaked tasks or cluster changes.
 ### 10.5 Phase 3 — Workload playbook coverage and progressive collection
 
 Dependencies: Phase 2.
-Suggested slices: startup/config/image; crash/OOM/probes; rollout/scheduling;
+Suggested slices: startup/config/image and the create-failure reason split;
+crash/OOM/probes; init and native sidecar ordering; rollout/scheduling including
+StatefulSet ordinals; eviction and preemption; termination behavior;
 Job/CronJob/autoscaler metadata. Each slice lands with its own fixtures and docs.
 
 - [ ] Add owner-verified current/previous revision grouping.
@@ -2198,6 +2893,10 @@ independently once their collectors and evidence types exist.
       and capability gaps.
 - [ ] Add PVC/scheduling/topology and attachment diagnosis.
 - [ ] Add Node, quota/admission, API reachability, and finalizer-owner analysis.
+- [ ] Add Pod Security rejection, removed API versions, and autoscaler capacity
+      evidence, each gated on discovered capability rather than assumed vendors.
+- [ ] Add mesh injection and proxy-readiness analysis where a mesh is discovered,
+      so meshed clusters stop producing confident wrong Service diagnoses.
 - [ ] Introduce namespace triage only after grouping and graph budgets are tested.
 - [ ] Add controller/version-specific integrations separately; unknown CRDs retain
       generic condition analysis without invented semantics.
@@ -2251,6 +2950,8 @@ integration action that actually mutates externally.
 - [ ] Add meaningful change/revision correlation, optional traces/alerts, and
       source mapping confidence.
 - [ ] Integrate Flux/Argo state without expanding into unknown destination clusters.
+- [ ] Turn the native Helm release history into typed change candidates (`5.8`):
+      release resolution, revision comparison, and structural values diffs.
 - [ ] Prepare local source diffs with explicit render provenance.
 - [ ] Add repository write/PR publication only as a separate configured capability.
 - [ ] Add SLO/application checks to the verification contract when configured.
@@ -2321,7 +3022,10 @@ Dependencies: whichever capabilities are being advertised as shipped.
       traffic, and cancellation latency on supported platforms.
 - [ ] Review dependency additions and feature boundaries; AI disabled should
       create no startup requests or background discovery of AI providers.
-- [ ] Complete help/config/provider/safety documentation and migration notes.
+- [ ] Complete help/config/provider/safety documentation and migration notes,
+      including the generated read-only ClusterRole and access tiers from `9.12`.
+- [ ] Publish Appendices A and B as shipped state, with each row's fixtures and
+      measured results, and remove rows that did not ship.
 - [ ] Run required repository checks for implementation PRs, including locked
       dependency validation; update Cargo.lock through Cargo when dependencies change.
 - [ ] Remove alpha restrictions only for capabilities with passing acceptance
@@ -2445,6 +3149,7 @@ Expected result: neither a fabricated success nor a duplicate mutation.
 | Generic plugin/Wasm support | Optional separate integration                                 | Versioned host capabilities and platform behavior         |
 | Repository publication      | Local patch first; explicit write capability later            | Revision pinning and source-rendering tests               |
 | Persistent/background agent | Out of interactive scope                                      | Separate ownership, lease, tenancy, and recovery design   |
+| Unauditable coverage        | Appendix A/B rows define what may be called supported         | Per-rule fixtures and held-out results before a claim     |
 
 Questions for the feature discussion: which incident families dominate the real
 workload; which observability fields reliably identify cluster/Pod/container;
@@ -2468,6 +3173,9 @@ the passive first slice described above.
 - [ ] The real app and disposable-cluster scenarios pass, including negative cases.
 - [ ] Performance and automation claims have a documented corpus and measurements.
 - [ ] Help, configuration, safety, provider, and feature documentation match what ships.
+- [ ] Appendices A and B describe exactly what shipped, with fixtures per row.
+- [ ] Required access is documented and generated from collector declarations.
+- [ ] Every AI request and every mutation has a durable local record.
 - [ ] Feature PRs link the agreed discussion and include the relevant required checks.
 
 ### 10.21 Reference notes
@@ -2493,3 +3201,124 @@ The primary local specifications remain [architecture](architecture.md),
 [configuration](configuration.md), and [plugin authoring](plugin-authoring.md).
 Recheck their actual implementation when a phase begins; the baseline will move
 while this feature is developed.
+
+## Appendix A — Rule registry
+
+A family is supported when it has a row here, a stable ID, fixtures, and a
+delivery phase. Prose in Blocks 3 and 4 describes how a rule reasons; this table
+is what may be claimed. Nothing outside it is advertised, measured, or counted
+toward coverage.
+
+Rule IDs are public surface: they appear in findings, exported bundles, reports,
+and in operators' own notes. They are therefore stable. A rule's behavior evolves
+through its version, a rule that splits keeps the original ID for the original
+meaning, and a removed rule's ID is retired rather than reused. A bundle
+referencing an unknown rule ID replays as unrecognized evidence, never as a
+different rule that happens to look similar.
+
+`Tier` is the access level from `9.12`, and `Phase` is the Block 10 delivery
+phase. `Outcomes` lists the session outcomes from `1.4` the rule can contribute
+to; no rule contributes `verified-recovered`, which only verification establishes.
+
+| Rule ID                                     | Targets                                        | Key evidence                          | Outcomes                  | Tier | Phase |
+| ------------------------------------------- | ---------------------------------------------- | ------------------------------------- | ------------------------- | ---- | ----- |
+| `workload.rollout.blocked`                  | Deployment, StatefulSet, DaemonSet, ReplicaSet | conditions, revisions, owned Pods     | diagnosed, blocked        | core | 3     |
+| `pod.scheduling.unschedulable`              | Pod                                            | scheduling condition, events, Nodes   | diagnosed, inconclusive   | full | 3     |
+| `container.image.pull`                      | Pod container                                  | waiting reason, events, pull secrets  | diagnosed                 | core | 3     |
+| `container.configuration.missing`           | Pod container                                  | references, named reads, events       | diagnosed, awaiting-input | core | 3     |
+| `container.crash.loop`                      | Pod container                                  | states, exit codes, previous logs     | diagnosed, inconclusive   | core | 3     |
+| `container.memory.oom`                      | Pod container                                  | OOM reason, limits, history           | diagnosed, inconclusive   | full | 3     |
+| `container.cpu.saturation`                  | Pod container                                  | throttling, requests, node load       | diagnosed, inconclusive   | full | 3     |
+| `container.probe.failure`                   | Pod container                                  | probe spec, probe events, logs        | diagnosed                 | core | 3     |
+| `container.create.failure`                  | Pod container                                  | waiting reason, kubelet events        | diagnosed                 | core | 3     |
+| `container.init_sidecar.ordering`           | Pod                                            | init order, restart policy, readiness | diagnosed, healthy        | core | 3     |
+| `container.termination.graceful`            | Pod container                                  | grace period, finish times, hooks     | diagnosed, healthy        | core | 3     |
+| `workload.statefulset.ordinal_blocked`      | StatefulSet                                    | ordinals, revisions, claims           | diagnosed, blocked        | core | 3     |
+| `workload.job.failure`                      | Job                                            | conditions, policy, owned Pods        | diagnosed                 | core | 3     |
+| `workload.cronjob.missed`                   | CronJob                                        | schedule, last times, concurrency     | diagnosed, inconclusive   | core | 3     |
+| `workload.autoscaling.blocked`              | HPA and its target                             | HPA conditions, metrics, requests     | diagnosed, blocked        | full | 3     |
+| `workload.leader_election.lease_contention` | controller workloads                           | Lease holder, renew time, Pod UIDs    | diagnosed, healthy        | full | 3     |
+| `workload.symptom.unexplained`              | any selection                                  | passing checks, change window         | healthy, inconclusive     | core | 3     |
+| `pod.evicted`                               | Pod and its controller                         | eviction events, QoS, node pressure   | diagnosed                 | full | 3     |
+| `pod.preempted`                             | Pod                                            | preemption events, priority class     | diagnosed                 | full | 3     |
+| `network.service.backends`                  | Service                                        | selector, EndpointSlices, Pods        | diagnosed, awaiting-input | core | 4     |
+| `network.dns.failure`                       | Pod, Service                                   | dnsPolicy, DNS endpoints, logs        | diagnosed, inconclusive   | full | 4     |
+| `network.policy.path`                       | source and destination                         | policies both sides, labels           | diagnosed, unsupported    | full | 4     |
+| `network.ingress.route`                     | Ingress                                        | class, rules, status conditions       | diagnosed, inconclusive   | full | 4     |
+| `network.gateway.route`                     | Gateway, Route                                 | listeners, parentRefs, conditions     | diagnosed, inconclusive   | full | 4     |
+| `mesh.sidecar.injection`                    | Pod, namespace                                 | injection config, proxy state         | diagnosed, healthy        | full | 4     |
+| `security.certificate.expiry`               | Certificate                                    | controller status, renewal metadata   | diagnosed                 | full | 4     |
+| `security.certificate.issuance`             | Certificate                                    | issuer, challenges, conditions        | diagnosed, blocked        | full | 4     |
+| `storage.claim.pending`                     | PVC                                            | phase, class, topology, consumers     | diagnosed, healthy        | full | 4     |
+| `storage.mount.attach`                      | Pod, PVC                                       | mount events, attachment, placement   | diagnosed                 | full | 4     |
+| `storage.capacity`                          | PVC, PV                                        | usage metrics, provider conditions    | diagnosed, inconclusive   | full | 4     |
+| `node.unhealthy`                            | Node                                           | conditions, lease, components         | diagnosed, blocked        | full | 4     |
+| `node.pressure`                             | Node                                           | pressure conditions, evictions        | diagnosed                 | full | 4     |
+| `node.capacity.autoscaler`                  | pending Pod                                    | provisioner status and claims         | diagnosed, blocked        | full | 4     |
+| `platform.authorization.denied`             | any                                            | denied verb, access review            | blocked, unsupported      | core | 4     |
+| `platform.admission.quota`                  | namespace, controller                          | quota, LimitRange, webhook health     | diagnosed, blocked        | full | 4     |
+| `platform.admission.pod_security`           | namespace, workload                            | PSA labels, rejection message         | diagnosed, blocked        | full | 4     |
+| `platform.api.unavailable`                  | context                                        | transport, discovery, throttling      | blocked, inconclusive     | core | 4     |
+| `platform.api.removed_version`              | any                                            | discovery, server version             | diagnosed                 | core | 4     |
+| `resource.terminating`                      | any                                            | deletion time, finalizers, owner      | diagnosed, unsupported    | core | 4     |
+
+Unknown custom resources are not a rule. They receive the generic condition and
+observed-generation analysis in `4.12`, which makes no family-specific claim.
+
+## Appendix B — Recipe registry
+
+A recipe is executable only with a row here. A finding, a model answer, a plugin
+report, or an imported bundle may request one of these IDs; none of them may
+supply an operation that is not one of these rows. `Intent` names where the
+desired value comes from: a recipe whose intent source is unavailable produces a
+handoff, not a guess.
+
+Risk classes are from `6.3`. `Phase` is when the row may first execute; rows
+reachable earlier as preview-only say so.
+
+| Recipe ID                           | From                       | Operation                 | Risk     | Intent                         | Verification                    | Phase |
+| ----------------------------------- | -------------------------- | ------------------------- | -------- | ------------------------------ | ------------------------------- | ----- |
+| `collect-additional-evidence`       | any rule                   | CollectAdditionalEvidence | D0       | rule prerequisite              | evidence or recorded gap        | 2     |
+| `run-approved-probe`                | network/probe rules        | RunApprovedProbe          | D1       | approved source/destination    | result with its perspective     | 4     |
+| `restore-known-service-target-port` | `network.service.backends` | PatchKnownFields          | R1       | contract or operator input     | endpoints converge, app check   | 6     |
+| `propose-source-change`             | most rules                 | SourceChangeProposal      | R1 local | verified source mapping        | revision deployed, checks pass  | 7     |
+| `resume-paused-rollout`             | `workload.rollout.blocked` | PatchKnownFields          | R2       | pause confirmed accidental     | rollout completes               | 6     |
+| `request-rollout-restart`           | `container.crash.loop`     | RequestRolloutRestart     | R2       | operator transience hypothesis | availability floor, no restarts | 6     |
+| `scale-workload`                    | autoscaling rules          | ScaleWorkload             | R2       | capacity intent                | ready replicas, stated benefit  | 6     |
+| `request-reconcile`                 | `5.2` ownership            | RequestReconcile          | R2       | ownership resolved             | expected revision reconciled    | 7     |
+| `correct-image-reference`           | `container.image.pull`     | SourceChangeProposal      | R2       | approved digest                | container starts, rollout done  | 7     |
+| `adjust-resource-budget`            | `container.memory.oom`     | SourceChangeProposal      | R2       | reviewed sizing evidence       | no OOM in window (mitigation)   | 7     |
+
+`restore-known-service-target-port` is preview-only from Phase 5 and executable
+from Phase 6; every other row is preview-only until its listed phase.
+
+Deliberately not recipes, in any phase of this plan: Helm rollback, Lease
+deletion, finalizer removal, force delete, PVC delete or recreate, node drain or
+cordon, PSA or policy weakening, webhook deletion or failure-policy change,
+NetworkPolicy allow-all, CoreDNS or upstream resolver edits, TLS Secret deletion,
+credential or RBAC changes, and applying generated YAML. Each is either an
+existing operator workflow with its own confirmation, or a decision with a named
+owner. Their absence here is the boundary, not an oversight.
+
+## Appendix C — Outcome matrix
+
+The outcomes in `1.4` are not interchangeable, and each has exactly one
+establishing authority. Rules propose, collectors observe, and only verification
+may claim recovery.
+
+| Outcome              | Meaning                                            | Established by                         | Never established by                    |
+| -------------------- | -------------------------------------------------- | -------------------------------------- | --------------------------------------- |
+| `healthy`            | No supported rule fires on fresh evidence          | Rules over complete collection         | Absence of evidence, or a failed read   |
+| `diagnosed`          | A finding explains the symptom with cited evidence | Rules with sufficient coverage         | Model prose, or a plugin severity label |
+| `awaiting-input`     | Diagnosis needs intent only the operator has       | Rules naming the missing intent        | Guessing a value to proceed             |
+| `blocked`            | A capability, authority, or policy stops progress  | Typed denial or policy decision        | Retrying with another identity          |
+| `mitigated`          | Impact dropped, root cause remains                 | Verification against declared checks   | A change being accepted by the API      |
+| `verified-recovered` | Declared checks passed in a fresh window           | Verification evaluators only           | Rules, AI, dry-run, or a timeout        |
+| `inconclusive`       | Evidence cannot distinguish the candidates         | Engine after budget or coverage limits | Treating a timeout as success           |
+| `unsupported`        | No rule or recipe covers this case                 | Registry lookup in Appendix A and B    | Emitting a nearby family's finding      |
+
+A session can hold a Kubernetes `healthy` state and an unexplained application
+symptom at the same time (`3.17`); the session outcome is then `inconclusive`,
+and the report says both. Mutation without verification is never more than
+`mitigated`, and a verification that runs out of budget or window is
+`inconclusive` rather than either success or failure.
