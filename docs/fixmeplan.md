@@ -119,6 +119,11 @@ Primary scope is Kubernetes incident investigation from Sofka's current context:
   into individual resources.
 - Explicit context: start from discovery and control-plane reachability;
   cluster-wide reads must be separately bounded and permitted.
+- Fleet and remote destinations: `:fix` requires a concrete, active cluster
+  context. Running `:fix` on an aggregated Fleet row or an Argo CD Application
+  managing remote destinations reports `fleet-drilldown-required` and directs
+  the operator to drill down into the target context first, avoiding ambiguous
+  cross-cluster queries or unintended mutations across clusters.
 - Imported evidence: replay deterministic analysis offline and clearly mark
   evidence as historical. Imported results cannot authorize live changes.
 
@@ -501,10 +506,16 @@ accounts, and individual keys, with their `optional` semantics. Collect matching
 startup/create events and namespace-scoped metadata for named dependencies.
 
 Distinguish missing object, missing required key, invalid mount/configuration,
-wrong namespace, and unreadable evidence. Metadata-only Secret access can verify
-existence but not the presence of a key. Do not promise key validation without
-disclosing and authorizing the more sensitive read; prefer existing failure
-events when available. Never persist Secret payloads into the investigation.
+wrong namespace, and unreadable evidence. For missing Secrets, inspect adjacent
+generator resources in the same namespace (External Secrets Operator
+`ExternalSecret`, Bitnami `SealedSecret`, or Vault `VaultStaticSecret`) using
+relationship discovery. If a generator targets the missing Secret name, correlate
+its status conditions (e.g. `SecretSynced: False`, provider 403, or expired token)
+to report why the Secret was not generated rather than stopping at a surface-level
+"secret not found" finding. Metadata-only Secret access can verify existence but
+not the presence of a key. Do not promise key validation without disclosing and
+authorizing the more sensitive read; prefer existing failure events when available.
+Never persist Secret payloads into the investigation.
 
 Prepare a correction only if the desired reference or missing data is supplied
 by a known source. Sofka cannot infer a password, connection string, feature flag,
@@ -623,6 +634,32 @@ Verification: fresh metrics are available, the controller observes the intended
 configuration, capacity responds within policy, and the application benefits.
 Do not interpret a larger replica count as proof that latency or error rate recovered.
 
+### 3.11 `workload.leader_election.lease_contention`
+
+Targets: controller Deployments, StatefulSets, ingress controllers (e.g. `ingress-nginx`),
+`cert-manager`, and custom operators utilizing `coordination.k8s.io/leases`.
+
+Gather the matching `Lease` object in the workload's namespace (or `kube-system`/lease
+namespace), `spec.holderIdentity`, `leaseDurationSeconds`, `renewTime`, and owned Pod
+UIDs/events and recent logs for lease acquisition failures.
+
+Separate these branches:
+
+- Normal active-passive standby: non-leader replicas report unready or idle by design
+  while the recorded leader Pod is healthy and renewing. Explain this configuration
+  before treating standby unreadiness as an incident.
+- Stale lease lockout: lease holder is a terminated, crashed, or missing Pod UID,
+  and the lease duration has not yet elapsed or clock skew prevents acquisition.
+- Lease thrashing / split-brain: rapid transitions of `holderIdentity` accompanied by
+  API latency or network partition symptoms.
+
+Remedies: report lease holder identity, remaining lease duration, and leader health.
+Do not delete Lease objects automatically; force-deleting a lease during transient
+slowness risks split-brain controller execution. Provide a controller-owner handoff.
+
+Verification: the intended leader replica acquires the lease, transitions to Ready,
+and renews without contention across the stability window.
+
 ## Block 4 — Deterministic playbooks: networking, storage, nodes, and platform failures
 
 ### 4.1 `network.service.backends`
@@ -637,6 +674,9 @@ Decision tree:
 - Complete selection yields no Pods: report the selector mismatch; ask for known
   backend intent before constructing a selector correction.
 - Matching Pods exist but none are ready: delegate to workload/container rules.
+  Where Pods are stuck in `ContainerCreating` with sandbox errors, distinguish CNI
+  IPAM exhaustion (e.g. AWS VPC CNI out of secondary ENI IPs, Calico/Cilium pool
+  exhaustion) and `hostPort` address collisions from container runtime faults.
 - Ready Pods exist but endpoint data is absent or inconsistent: investigate the
   controller and collection freshness; do not write EndpointSlices manually.
 - Named targetPort fails to resolve or numeric port disagrees with an approved
@@ -739,10 +779,13 @@ StorageClass reference and binding mode, selected-node annotation if present,
 bound PV identity if any, and consuming Pods' scheduling constraints.
 
 Distinguish a nonexistent StorageClass, unavailable provisioner, capacity/provider
-failure, incompatible static PV, and topology placement. With delayed binding,
-a Pending PVC can be expected until a suitable consumer is scheduled. Treat the
-Pod and claim as a coupled scheduling problem rather than racing to replace
-the claim. See [persistent volume lifecycle](https://kubernetes.io/docs/concepts/storage/persistent-volumes/).
+failure, incompatible static PV, and topology placement. For bound PVs with
+`nodeAffinity` constraints (e.g. cloud volumes pinned to a specific Availability
+Zone), verify whether consuming Pod scheduling constraints or Node selectors
+conflict with the volume's required zone topology (`volume node affinity conflict`).
+With delayed binding, a Pending PVC can be expected until a suitable consumer is
+scheduled. Treat the Pod and claim as a coupled scheduling problem rather than
+racing to replace the claim. See [persistent volume lifecycle](https://kubernetes.io/docs/concepts/storage/persistent-volumes/).
 
 Candidate remedies: approved template/class correction for a new claim,
 provisioner investigation, or capacity handoff. Existing bound claims, immutable
@@ -758,8 +801,11 @@ configured metrics provider before considering exec or a helper workload.
 
 Distinguish an attachment to an old node, topology mismatch, mount permission
 failure, CSI health, full filesystem, full inode space if measured, and backend
-capacity. `ReadWriteOnce` alone is not evidence of single-Pod exclusivity;
-diagnosis must consider actual placement and driver semantics.
+capacity. Distinguish `ReadWriteOnce` from `ReadWriteOncePod` (RWOP): RWOP strictly
+forbids multiple Pods on the same node or across nodes from mounting simultaneously,
+which frequently blocks rolling updates when a replacement Pod cannot attach until
+the old Pod fully terminates. `ReadWriteOnce` alone is not evidence of single-Pod
+exclusivity; diagnosis must consider actual placement, access mode, and driver semantics.
 
 Expansion is a later high-impact recipe requiring driver/class support, known
 cost/size intent, quota checks, and a clear statement that shrink/rollback may be
@@ -814,9 +860,12 @@ when visible, admission policy references, webhook Service health, and the faile
 object's relevant resource/security settings.
 
 Separate exhausted quota, LimitRange defaulting/validation, policy rejection,
-webhook timeout, unreachable webhook backend, and TLS/certificate problems. A
-failure to create Pods can be a control-plane dependency incident even when the
-workload template is correct.
+webhook timeout, unreachable webhook backend, and TLS/certificate problems.
+Specifically identify circular webhook deadlocks: when a `ValidatingWebhookConfiguration`
+or `MutatingWebhookConfiguration` with `failurePolicy: Fail` intercepts the namespace
+or Pod creation of its own backend Service, or intercepts critical platform dependencies
+like CNI or DNS that the webhook backend requires to start. A failure to create Pods
+can be a control-plane dependency incident even when the workload template is correct.
 
 Candidate remedies: a source manifest complying with known policy, recovery of
 the webhook workload, or a quota-owner request. Do not delete a webhook, switch
@@ -846,8 +895,13 @@ the visible symptom. A deleted API object can leave infrastructure, data, or
 processes behind. Prepare a cleanup-owner handoff with exact identifiers.
 
 Unknown CRDs receive generic condition/observed-generation/event analysis and
-relationship navigation. Report `unsupported-controller-semantics` for stronger
-claims until a versioned integration has fixtures and declared capabilities.
+relationship navigation. Adopt the standard `metav1.Condition` convention (KEP-1623)
+and `kstatus` reconciliation heuristics: check standard condition types (`Ready`,
+`Stalled`, `Reconciling`), verify whether `observedGeneration >= metadata.generation`,
+and evaluate negative-polarity condition types (`Degraded`, `Failed`). This gives
+deterministic health evaluation across conformant custom resources without hardcoded
+per-CRD logic. Report `unsupported-controller-semantics` for stronger claims only when
+conditions lack standard schema or exhibit ambiguous custom states.
 
 ## Block 5 — Change correlation, GitOps, observability, and external integrations
 
@@ -1104,7 +1158,11 @@ that patch covers every subresource, or that dry-run avoids normal authorization
    recipe's path/value/action allowlist.
 3. Read each target freshly; verify UID, relevant spec values, generation,
    ownership, lifecycle state, and application/controller constraints.
-4. Evaluate policy, permissions, readonly, disruption budgets, and target limits.
+4. Evaluate policy, permissions, readonly, target limits, and PodDisruptionBudgets
+   (PDB). For mutating recipes that restart or scale down workloads (`RequestRolloutRestart`,
+   `ScaleWorkload`), inspect matching PDBs in the namespace. If `status.disruptionsAllowed == 0`
+   or if current healthy replicas are at the minimum floor, halt automated execution
+   and flag disruption risk in the approval preview.
 5. Request server dry-run for supported mutation operations where policy allows
    it. Display rejection details and admission/defaulting changes relevant to
    the proposed diff. Dry-run is validation, not a prediction of recovery.
@@ -1577,7 +1635,7 @@ Findings                          | Selected finding / evidence
                                   | Intent: not yet known
 
 Summary  Evidence  Dependencies  Changes  Plan  Verification  AI
-Enter open  l logs  E events  p plan  r refresh  ? help  Esc back
+Enter open  l logs  E events  p plan  y yank  r refresh  ? help  Esc back
 ```
 
 At narrow widths, use one pane with the same content order. Do not squeeze raw
@@ -1596,11 +1654,17 @@ of low-level API requests.
 - `p` opens plan candidates; selecting one prepares a preview without mutation.
 - Apply is an explicit action with the plan ID and diff visible; existing typed
   context/name confirmation rules still apply.
+- `y` copies the sanitized Markdown diagnosis summary or proposed plan diff
+  directly to the system clipboard using Sofka's clipboard integration.
 - `l` and `E` navigate to logs/events for the exact finding target when possible.
 - `r` refreshes evidence without changing the root scope.
 - The AI action opens disclosure first; it does not silently grant access to logs.
 - Esc/back cancels collection and returns to the prior view; submitted mutation
   outcomes stay recorded and visible through the operation lifecycle.
+
+From `:explain` (`X`), pressing `f` or selecting an unresolved diagnostic gap
+transitions directly into `:fix` on the same resource, reusing cached observations
+and avoiding retyping in the command palette.
 
 Use stable finding/evidence IDs to preserve selection as results stream in.
 If the selected finding disappears or its resource is replaced, visibly clear
@@ -1887,9 +1951,10 @@ network perspective, requested privileges, expected traffic, timeout, and cleanu
 limits. Use minimal privilege and quotas; no host mounts/host namespaces as a
 default diagnostic convenience.
 
-An ephemeral container modifies an existing Pod and cannot simply be removed
-from that Pod after investigation. Label that lasting change in the preview;
-do not promise full automatic cleanup. See
+An ephemeral container modifies an existing Pod and cannot be removed or stopped
+without terminating the Pod. Ephemeral container entries remain permanently in the
+Pod's API specification. Make this lasting modification prominent in the D1 capability
+confirmation; do not promise automatic cleanup or ephemeral container deletion. See
 [ephemeral container behavior](https://kubernetes.io/docs/concepts/workloads/pods/ephemeral-containers/).
 
 For separate helpers, record UID and a session ownership marker, attach an
@@ -1994,6 +2059,9 @@ Stage scenarios progressively:
 | Unschedulable request/selector             | Evidence-backed branch; no relaxed policy               |
 | Service targetPort drift with known intent | Assisted narrow correction and traffic verification     |
 | Pending delayed-binding claim              | No false diagnosis before scheduling decision           |
+| Missing secret with external generator     | Identifies failing ExternalSecret condition as cause    |
+| Stale leader election lease lockout        | Identifies dead holder UID and avoids unsafe deletion   |
+| Rolling restart blocked by PDB             | Halts execution when disruptionsAllowed is zero         |
 | Read-limited service account               | Useful partial result with explicit denied checks       |
 | Concurrent operator edit                   | Conflict handling without overwriting the edit          |
 | Restarted/disconnected Sofka               | Reconciliation of submitted operations; no blind replay |
