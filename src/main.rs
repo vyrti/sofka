@@ -205,6 +205,8 @@ async fn run_main(args: Args) -> Result<()> {
             "sanitize" => {
                 sofka::sanitize::run(args.allow_v1_client_cert, args.no_tls_resumption).await
             }
+            "popeye" => sofka::wasm_plugin::run("popeye").map_err(anyhow::Error::msg),
+            "chaos-kill" => sofka::wasm_plugin::run("chaos-kill").map_err(anyhow::Error::msg),
             other => Err(anyhow::anyhow!("unknown core plugin adapter '{other}'")),
         };
     }

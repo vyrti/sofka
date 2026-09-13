@@ -51,6 +51,7 @@ tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.0", features = ["decompression-gzip", "trace", "util", "map-response-body"] }
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.2"
+wasmi = { version = "=2.0.0", default-features = false, features = ["auto-dispatch", "hash-collections", "stable", "std", "validate"] }
 x509-parser = { version = "0.18", default-features = false }
 
 [profile.release]

@@ -396,7 +396,14 @@ pub fn read_manifest(text: &str) -> Result<(Vec<Plugin>, Option<Package>), Strin
 
 /// The manifest of every package sofka ships. Kept as real files under
 /// `plugins/` so `--validate-plugin` covers them like any other package.
-const BUNDLED: &[(&str, &str)] = &[("sanitize", include_str!("../plugins/sanitize/plugin.toml"))];
+const BUNDLED: &[(&str, &str)] = &[
+    ("sanitize", include_str!("../plugins/sanitize/plugin.toml")),
+    ("popeye", include_str!("../plugins/popeye/plugin.toml")),
+    (
+        "chaos-kill",
+        include_str!("../plugins/chaos-kill/plugin.toml"),
+    ),
+];
 
 /// The packages sofka ships, with `command` pointed at the running executable.
 /// The adapters live in this binary, so a normal install has nothing to copy

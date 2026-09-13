@@ -54,3 +54,5 @@ pub mod thresholds;
 pub mod timeline;
 pub mod ui;
 pub mod views;
+pub mod wasm_chaos_kill;
+pub mod wasm_plugin;
