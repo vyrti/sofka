@@ -1,0 +1,2427 @@
+# `:fix`: automated investigation, verified remediation, and AI-assisted escalation
+
+Status: design proposal; no implementation is included in this change.
+
+Baseline: `main` at `f014001c797eb6f61e8f8d61f2fe5d0957baaf02`, inspected on
+2026-09-13. File paths below describe that baseline unless marked **proposed**.
+The Wasmi/Popeye experiment is a separate branch and is not a prerequisite.
+
+This document is written in completed blocks. Each block specifies behavior,
+contracts, limitations, and implementation work rather than only a feature name.
+It can serve as the scope proposal for the repository's feature discussion;
+record the agreed discussion before feature implementation and link it from
+the implementation issues and pull requests. The behavior, APIs, budgets, and
+configuration examples below are proposed, not existing Sofka capabilities.
+
+## Contents
+
+1. Product contract, automation target, and boundaries.
+2. Architecture, evidence contracts, and investigation scheduling.
+3. Deterministic playbooks: workload, container, and scheduling failures.
+4. Deterministic playbooks: networking, storage, nodes, and platform failures.
+5. Change correlation, GitOps, observability, and external integrations.
+6. Remediation planning, authority, execution, verification, and recovery.
+7. AI API integration, evidence disclosure, and constrained tool use.
+8. TUI interaction, command grammar, configuration, and reports.
+9. Performance budgets, security properties, tests, and evaluation.
+10. Implementation sequence, worked incidents, delivery gates, and references.
+
+## Block 1 — Product contract, automation target, and boundaries
+
+### 1.1 The experience to build
+
+An operator selects an unhealthy resource and enters `:fix`. Sofka immediately
+starts a bounded investigation of that resource and its dependencies. It shows
+what is affected, what evidence it has, the strongest explanations, what it still
+cannot see, and the next useful diagnostic action. Common investigations complete
+without asking the operator to repeatedly open YAML, chase owners, find previous
+logs, interpret events, or remember a sequence of kubectl commands.
+
+Where a reviewed remediation exists, Sofka prepares the exact operation, its
+scope, its prerequisites, and a verification plan. The operator can approve it,
+or a separately configured automation policy can authorize a narrow recipe.
+Where deterministic analysis stops, an explicitly enabled AI API receives an
+approved, minimized evidence package and helps investigate the remaining gap.
+The same execution and authorization machinery applies to either source of a
+proposal.
+
+Example: for a Deployment whose new Pods cannot start, `:fix` follows the current
+ReplicaSet, sees a missing required ConfigMap, correlates the event to the exact
+Pod UID, distinguishes it from a crash or scheduling failure, and identifies
+the source manifest if that provenance is available. It can prepare a source
+change only when the intended reference is known. It does not invent the missing
+configuration, restart healthy old replicas, or call an AI API to explain a
+straightforward missing dependency.
+
+### 1.2 What “automate 80–90%” means
+
+The target is to eliminate 80–90% of repetitive operator effort within a declared,
+representative incident workload. It is a hypothesis to validate, not a fact about
+all SRE/DevOps work and not a target percentage of production resources mutated.
+
+Track separate outcomes:
+
+| Metric                               | Definition                                                                                    | Proposed target                       |
+| ------------------------------------ | --------------------------------------------------------------------------------------------- | ------------------------------------- |
+| Routine-work reduction               | `1 - assisted active operator minutes / baseline active operator minutes` on paired scenarios | 80–90% after broad playbook coverage  |
+| Deterministic investigation coverage | Eligible incidents reaching an evidence-backed diagnosis and next action without AI           | 80–90% of the declared routine cohort |
+| Remediation eligibility              | Incidents with enough intent, authority, and a reviewed executable recipe                     | Report separately; no invented target |
+| Verified recovery rate               | Executed plans satisfying predeclared recovery checks within their window                     | Publish per recipe and environment    |
+| AI escalation rate                   | Investigations using any model call divided by investigations started                         | Measure; do not force to 10–20%       |
+| Unsupported or inconclusive rate     | Incidents lacking capabilities, reliable evidence, or supported reasoning                     | Always include in overall reporting   |
+
+The remaining work is not guaranteed to be solvable by AI. Application bugs,
+business intent, inaccessible infrastructure, and ambiguous changes can still
+require an engineer, vendor, or application owner. AI assists that work through
+the API; it does not replace missing evidence or approval.
+
+Measurement rules:
+
+- Publish both overall incident results and results for the explicitly supported
+  cohort. Show the cohort definition and excluded cases before reporting coverage.
+- Count an automated handoff as a useful outcome, not as a repaired incident.
+- Count evidence collection and correct abstention separately from a confirmed
+  root cause. Ten successful API calls are not ten solved diagnostic tasks.
+- Measure active operator time separately from waiting for a rollout, retry,
+  storage operation, upstream recovery, or an AI response.
+- Use held-out incidents, negative cases, multi-fault cases, and different
+  operators. Avoid tuning a demo until it is the only success measure.
+- Track regressions, incorrect suggestions, unauthorized operations, and false
+  declarations of recovery alongside speed and coverage.
+
+### 1.3 Levels of automation
+
+| Level    | What Sofka can do                                                                        | Authority                                           |
+| -------- | ---------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| Observe  | Gather scoped Kubernetes metadata, conditions, events, and permitted logs/metrics        | Current identity and collection policy              |
+| Diagnose | Run deterministic rules, rank findings, select the next safe collector                   | Local engine; no mutation                           |
+| Prepare  | Produce a typed remediation, exact diff, verification checks, and source change proposal | No execution authority implied                      |
+| Assist   | Execute a selected, reviewed plan                                                        | Operator approval plus RBAC and guardrails          |
+| Automate | Execute specific approved recipes within explicit limits                                 | Opt-in policy, still subject to RBAC and guardrails |
+| Escalate | Send approved evidence to an AI API or create a local handoff                            | Independent disclosure and integration policy       |
+
+Default `:fix` performs Observe, Diagnose, and Prepare. It does not silently
+opt into AI, create debug containers, execute inside Pods, or mutate resources.
+Operators who want more automation can grant durable, reviewable policy for
+specific recipes and scopes; they should not have to confirm each GET request.
+
+### 1.4 Scope and entry points
+
+Primary scope is Kubernetes incident investigation from Sofka's current context:
+
+- Selected Pod or workload: investigate its ownership tree and blocking
+  dependencies, not every object in the cluster.
+- Selected Service or route: investigate the actual backend path, endpoint
+  readiness, and relevant workload health.
+- Selected PVC: investigate binding, placement, attachment, and consuming Pods.
+- Selected Node: investigate node conditions and a bounded set of affected Pods.
+- Explicit namespace: group symptoms into incident candidates before drilling
+  into individual resources.
+- Explicit context: start from discovery and control-plane reachability;
+  cluster-wide reads must be separately bounded and permitted.
+- Imported evidence: replay deterministic analysis offline and clearly mark
+  evidence as historical. Imported results cannot authorize live changes.
+
+The first release supports a selected object and an explicit object argument.
+Namespace triage, broader incident grouping, integrations, and unattended recipes
+arrive in later phases with separate acceptance gates.
+
+Outcomes include `healthy`, `diagnosed`, `mitigated`, `verified-recovered`,
+`awaiting-input`, `blocked`, `inconclusive`, and `unsupported`. These are not
+interchangeable. A healthy Kubernetes workload can still have an application
+incident, which must remain visible when application signals disagree.
+
+### 1.5 What the first versions deliberately leave to operators
+
+- Application source-code edits, database repair, schema migrations, and data
+  deletion; these need domain knowledge and independent deployment processes.
+- Cloud IAM changes, firewall changes, infrastructure resizing, host filesystem
+  edits, partition changes, and SSH-based repair.
+- Cluster bootstrap, upgrade, control-plane or etcd repair, and mass eviction.
+- Secret generation, credential rotation, broad RBAC grants, disabling admission
+  policies, bypassing TLS validation, and removing safety constraints to make a
+  failing operation succeed.
+- An autonomous background controller or cross-cluster incident agent. `:fix`
+  initially runs as a bounded interactive Sofka session.
+
+For those cases, automate evidence gathering, identify the responsible system,
+prepare an actionable handoff, and explicitly state what cannot be concluded.
+
+### 1.6 Existing foundation and gaps
+
+| Existing area                            | Reuse                                                   | Gap to close                                                                      |
+| ---------------------------------------- | ------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `src/explain.rs`                         | Pure workload/Pod analysis and evidence navigation      | Findings are display lines; introduce structured diagnosis before planning writes |
+| `src/app/explain.rs`                     | Background gathering, refresh ownership, request IDs    | Extend to staged collection and explicit incomplete evidence                      |
+| `src/adjacent.rs`, `src/app/adjacent/`   | Resource relationships and bounded gathering patterns   | Build a typed incident graph with provenance and edge uncertainty                 |
+| `src/timeline.rs`                        | Session-local changes                                   | It is not historical cluster audit or deployment history                          |
+| `src/bundle.rs`, `src/redact.rs`         | Bundle formatting and credential scrubbing              | AI export needs an additional field allowlist and reviewed disclosure boundary    |
+| `src/rightsize.rs`                       | Existing resource-sizing reasoning                      | A snapshot does not establish historical saturation or a safe new limit           |
+| `src/diagnostics.rs`, `src/app/authz.rs` | API health and authorization diagnostics                | Per-session capability matrix and partial-failure semantics                       |
+| `src/app/guardrails.rs`                  | Deny, strongest confirmation, smallest bulk limit       | Gate both `fix:*` recipes and every underlying action at execution time           |
+| `src/journal.rs`                         | Session action records                                  | Add separate plan/step/outcome records; current journal records starts            |
+| `src/plugins.rs`, `src/app/plugins.rs`   | Bounded tool execution and report display               | Reports are evidence, not authority to execute suggested commands                 |
+| `src/app/mod.rs`, `src/store.rs`         | Command registration, state, generation-tagged messages | Add an investigation state machine and stable finding selection                   |
+
+Keep `:explain` available as the lightweight deterministic explanation view.
+`:fix` adds an investigation lifecycle and remediation planning. Where reasoning
+overlaps, share structured evaluators and render them into both interfaces.
+Do not parse `:explain`'s human-readable strings to decide a mutation.
+
+### 1.7 Acceptance contract before implementation expands
+
+A first useful slice must run on an unhealthy selection, show linked evidence
+for at least one complete failure family, distinguish missing data from health,
+remain responsive during API stalls, and leave the cluster unchanged by default.
+It must work with AI disabled and with no external scanner installed.
+
+Every later playbook needs a stable rule ID, required evidence, contradictory
+evidence, supported versions/capabilities, precise output states, representative
+fixtures, a cost bound, and a named verification strategy. A mutation-capable
+playbook additionally needs a reviewed typed recipe, authority checks, concurrency
+protection, failure handling, and an explicit recovery or escalation policy.
+
+## Block 2 — Architecture, evidence contracts, and investigation scheduling
+
+### 2.1 Execution pipeline and module ownership
+
+```text
+palette / selected object
+          |
+     scope + identity + collection policy
+          |
+     bounded evidence collectors <--- next useful diagnostic requests
+          |                                      ^
+     immutable evidence snapshots --> pure rules + incident graph
+                                               |
+                                    findings + gaps + candidates
+                                      /                  \
+                            deterministic plan       AI escalation
+                                      \                  /
+                                     typed proposed plan
+                                              |
+                              policy + approval + live preflight
+                                              |
+                                  sequential typed executor
+                                              |
+                             fresh verification + outcome journal
+```
+
+Proposed modules; these names are planning targets, not files to create all at once:
+
+| Module                                | Responsibility                                                             | Must not own                                  |
+| ------------------------------------- | -------------------------------------------------------------------------- | --------------------------------------------- |
+| `src/fix/mod.rs`, `model.rs`          | Versioned session, evidence, findings, plans, and outcomes                 | TUI widgets or transport details              |
+| `src/fix/scope.rs`                    | Resolve explicit identities, namespace limits, and graph expansion         | Implicit fleet traversal                      |
+| `src/fix/collect/`                    | Typed Kubernetes collectors and provider adapters                          | Conclusions or mutation recipes               |
+| `src/fix/graph.rs`                    | Provenance-bearing relationships and incident grouping                     | Assuming every nearby object is causal        |
+| `src/fix/rules/`                      | Pure evaluators, prerequisites, contradictions, stable rule IDs            | Network calls, AI calls, shell commands       |
+| `src/fix/engine.rs`                   | Scheduling, deduplication, cancellation, and budget accounting             | UI-thread blocking                            |
+| `src/fix/plan.rs`, `recipes/`         | Produce typed plans from evidence and known intent                         | Executing a plan while constructing it        |
+| `src/fix/policy.rs`                   | Combine recipe policy, existing guardrails, and identity                   | A second weaker authorization system          |
+| `src/fix/execute.rs`, `verify.rs`     | Preflight, mutation steps, outcomes, and recovery checks                   | Reinterpreting model prose as executable code |
+| `src/fix/ai/`                         | Disclosure, provider transport, schema validation, constrained tool broker | Kubernetes credentials in prompts             |
+| `src/fix/report.rs`, `history.rs`     | Local export, replay, retention, and recovery metadata                     | Treating imported plans as approved           |
+| `src/app/fix.rs`                      | Commands, view state, messages, lifecycle integration                      | Owning the diagnostic algorithms              |
+| `src/ui/fix.rs` or a focused renderer | Findings, evidence, plan preview, progress                                 | Starting background work during drawing       |
+
+Keep `src/ui.rs` as the integration point if introducing a renderer submodule;
+avoid refactoring the whole UI to deliver the first slice. Extend existing
+provider and authentication facilities rather than creating duplicate clients.
+
+### 2.2 Resource and session identity
+
+`ResourceIdentity` contains an opaque cluster identity, API group/version/resource,
+namespace if namespaced, name, and UID when resolved. A context name is a display
+and configuration lookup value, not sufficient identity. Two kubeconfig entries
+can share a name over time, and one name can later point to a different server.
+
+`ClusterIdentity` binds a session to a client configuration generation and a
+non-exported connection fingerprint. Record a cluster UID when available without
+requiring additional privileged reads. Do not use credential values as identity
+or place the raw fingerprint inputs in logs. Reauthentication or configuration
+reload invalidates execution approval when its effective identity changes.
+
+`FixSession` owns:
+
+- A random session ID, scope, root identities, start time, and operator symptom.
+- Client generation, authorization/configuration revision, and evidence revision.
+- A cancellation token, task ownership, and independent budgets per subsystem.
+- An immutable evidence store plus rule evaluation outputs for each revision.
+- The selected hypothesis, candidate plans, approvals, and step outcomes.
+- Coverage gaps, unavailable capabilities, and the reason each collector stopped.
+- AI disclosure approvals and usage accounting, independent of mutation approval.
+
+Background messages carry `{generation, session_id, evidence_revision, request_id}`.
+UI completion messages additionally retain status-claim ownership. A result from
+a previous context, cancelled request, or older evidence revision cannot replace
+current findings or clear another operation's progress indicator.
+
+### 2.3 Evidence records
+
+`EvidenceRecord` must separate observed data from interpretation. Required fields:
+
+| Field                                   | Meaning                                                                                    |
+| --------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `id` and `schema_version`               | Stable reference within an exported session                                                |
+| `subject`                               | Exact resource identity or explicitly named external signal                                |
+| `collector` and `collector_version`     | Provenance and replay compatibility                                                        |
+| `collected_at`, `observed_at`, `window` | Local receipt, source event time, and interval if applicable                               |
+| `resource_version`, `generation`        | Kubernetes concurrency markers where supplied                                              |
+| `source_kind`                           | API read, watch cache, log, metric, event, provider, user statement, or tool               |
+| `status`                                | Complete, empty, partial, forbidden, unavailable, unsupported, timed out, stale, or failed |
+| `coverage`                              | Scope, selectors, pages, limits, truncation, sampling, and clock uncertainty               |
+| `payload`                               | Typed normalized data and references to bounded raw local evidence                         |
+| `sensitivity`                           | Metadata, internal, potentially sensitive, secret-derived, or forbidden export             |
+| `digest`                                | Integrity over the normalized evidence payload; never an authority token                   |
+
+“No matching objects” is conclusive only when the requested scope was fully read
+and the collection succeeded. A 403, an expired continuation token, an incomplete
+event stream, and a successful empty list produce different statuses.
+
+Do not compare resourceVersion strings numerically or infer cross-resource time
+ordering from them. Use them as opaque concurrency tokens. A session spanning
+different reads is not an atomic snapshot of the cluster; retain the collection
+window and refresh safety-critical inputs before planning or executing.
+See [Kubernetes API concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/).
+
+### 2.4 Findings, hypotheses, and evidence strength
+
+Introduce `DiagnosticFinding` independently of the existing display `Finding`:
+
+- Stable `rule_id`, rule version, category, severity, and affected identities.
+- Concise observation, suspected cause, and operational impact as separate fields.
+- Supporting evidence IDs and precise locations: JSON pointers, event IDs, log
+  excerpt ranges, or metric query/window references.
+- Contradicting evidence IDs and unresolved prerequisites.
+- Evidence strength: `observed`, `strong-inference`, `hypothesis`, or `unknown`.
+- Coverage and freshness constraints; confidence cannot exceed evidence coverage.
+- Candidate next collectors, recipe IDs if applicable, and verification hints.
+- Attribution to deterministic rules, an external scanner, AI, or operator input.
+
+Use categorical strength initially. If a later version presents a probability,
+calibrate it against a held-out labeled corpus and disclose what it means.
+A rule score used to sort findings is not a percentage probability of correctness.
+
+Deduplicate repeated symptoms using resource UID, container identity, rule ID,
+failure signature, and time window. Preserve recurrence counts as evidence;
+do not hide a second independent fault merely because it has the same category.
+
+### 2.5 Resource graph and incident grouping
+
+Edges distinguish `owned-by`, `selects`, `references`, `scheduled-on`, `mounts`,
+`routes-to`, `managed-by`, and `temporally-correlated`. Each edge records the
+field, selector, owner UID, or integration record that established it.
+
+- Follow controller owner references by UID. Deployment → ReplicaSet → Pod
+  requires both ownership hops, not only matching application labels.
+- Service selectors define a relationship independent of ownership. Resolve
+  selectors completely and show ambiguity or truncation.
+- Expand only rule-requested edges. Default maximum depth and object budget are
+  explicit; encountering a limit creates a visible coverage gap.
+- Treat cycles and repeated nodes as normal graph input. Deduplicate by identity.
+- Group likely shared causes, such as several Pods on one pressured Node, while
+  keeping the individual symptom findings and supporting evidence accessible.
+- A temporal correlation edge never becomes a causal edge solely through ranking.
+- A cross-namespace or cluster-scoped dependency does not silently authorize
+  broader reads or mutations. Show the blocked edge and requested capability.
+
+### 2.6 Progressive collection algorithm
+
+1. Validate the command, pin identity, resolve current scope, and allocate budgets.
+2. Render the cached selection immediately as provisional evidence. Read the
+   selected object freshly before presenting actionable conclusions.
+3. Obtain discovery/capability information on demand. Queue root status,
+   owner chain, directly referenced objects, and recent UID-correlated events.
+4. Run applicable rules as their required evidence becomes available. Emit useful
+   partial findings; do not wait for every optional provider.
+5. Select the next collector from unresolved rule prerequisites, weighing expected
+   diagnostic value against latency, bytes, authorization, and incident scope.
+6. Collect bounded current/previous logs and configured historical metrics only
+   for relevant containers and windows. Avoid a whole-namespace log download.
+7. Reevaluate dependent rules only. Invalidate findings when their input evidence
+   is replaced, goes stale, or was collected for a replaced object.
+8. Stop when the requested depth is complete, evidence supports a useful outcome,
+   remaining work needs consent, budgets expire, or the user cancels.
+9. Report completed checks, unfinished checks, gaps, and proposed next actions.
+
+Collector cache keys include cluster identity, auth/config generation, resource
+identity or query, time window, collector version, and sensitivity policy. Never
+reuse evidence across identities merely because a resource name matches.
+Share in-flight reads within a session. Do not let one cancelled consumer kill
+a collector still required by another active consumer.
+
+### 2.7 Collector effects and permissions
+
+Every collector declares an effect class and exact required API verbs/subresources:
+
+- Passive API reads: metadata, conditions, events, logs, discovery, metrics.
+- Authorization checks: narrowly scoped access-review requests; these may use
+  HTTP POST without being resource remediation, and still need authorization.
+- External reads: only configured provider endpoints with matching credentials.
+- Active probes: connection attempts, HTTP requests, DNS tests, or port-forwards;
+  they have traffic and perspective consequences even if they do not edit a Pod.
+- Runtime access: Pod exec, attach, debug containers, or helper workloads; these
+  pass existing shell/debug/mutation controls and require explicit policy.
+
+Capability denial is a typed result, not a reason to retry with another identity,
+switch to kubectl to evade RBAC, or ask AI to bypass permissions. Discovery failure
+must not be interpreted as “that component is not installed.”
+
+### 2.8 Lifecycle and cancellation
+
+Investigation states: `resolving → collecting → analyzing → ready`, with explicit
+branches to `awaiting-capability`, `awaiting-ai-consent`, `cancelled`, or `failed`.
+Execution has its own state machine in Block 6. New evidence can advance a ready
+session to a new analysis revision without rewriting the history of an executed
+plan.
+
+Leaving the view cancels investigation work by default; reopening uses retained
+bounded results and requests a refresh. Context changes cancel all old-context
+collectors and invalidate approvals. During a submitted mutation, cancellation
+stops future steps but cannot unsend the current request. Preserve enough state
+to reconcile an unknown result and account for created helper resources.
+
+## Block 3 — Deterministic playbooks: workload, container, and scheduling failures
+
+### 3.1 A playbook is an executable diagnostic contract
+
+Each playbook is a versioned Rust evaluator plus collector requirements and
+optional reviewed remediation recipes. Initial rules ship with Sofka; arbitrary
+remote rule downloads and executable user YAML are out of scope.
+
+Required playbook specification:
+
+1. Trigger: resource types, state predicates, and relevant user-reported symptoms.
+2. Evidence prerequisites: mandatory versus optional inputs, freshness, scope,
+   API availability, and maximum collection cost.
+3. Decision tree: observations that support or refute each diagnosis.
+4. Findings: stable IDs, exact evidence links, impact, and remaining uncertainty.
+5. Next checks: bounded collectors that could distinguish competing causes.
+6. Remediation options: reviewed recipe IDs, required intent, and risk classification.
+7. Verification: conditions that distinguish mitigation from actual recovery.
+8. Exclusions: known false positives, version differences, intentional states,
+   and unsupported semantics.
+9. Tests: positive, negative, ambiguous, permission-denied, stale, replaced,
+   truncated, and multi-fault scenarios.
+
+Prefer native API fields and conditions. Treat event messages and log signatures
+as supporting evidence because wording can differ by component and version.
+The diagnostic approach should follow the resource-focused workflow in the
+[Kubernetes application debugging guide](https://kubernetes.io/docs/tasks/debug/debug-application/).
+
+### 3.2 `workload.rollout.blocked`
+
+Targets: Deployments, StatefulSets, DaemonSets, and ReplicaSets; distinguish each
+controller's desired/updated/ready/available semantics.
+
+Gather the current object, observed generation, strategy, conditions, controller
+revisions or ReplicaSets where relevant, owned Pods, and recent creation/scheduling
+events. Identify current and previous revisions explicitly. Existing healthy Pods
+must not conceal a failing new revision, and old terminating Pods must not make
+an otherwise completed rollout appear to be a new crash incident.
+
+Decision tree:
+
+- Controller has not observed the new generation: label reconciliation lag and
+  check its duration; do not immediately declare a failed application rollout.
+- New Pods were never created: inspect ReplicaSet/controller events for quota,
+  admission, service-account, or missing dependency errors.
+- New Pods are Pending: delegate to scheduling and PVC rules.
+- Containers are waiting/terminating: delegate to image, configuration, crash,
+  and probe rules at the exact container and revision.
+- Updated Pods exist but readiness does not progress: inspect readiness gates,
+  probes, minimum-ready windows, and the controller's update strategy.
+- A rollout is intentionally paused, partitioned, or waiting under OnDelete:
+  explain the configuration before treating lack of progress as an incident.
+
+Candidate remedies: approved source correction; revert to an explicitly identified
+compatible revision; resume a rollout only after the operator confirms that pause
+was not intentional. No universal “restart deployment” action for every blocker.
+
+Verify the controller observes the intended generation, updated/available counts
+meet the declared strategy, blocking Pods are resolved, and the stable observation
+window passes. If application probes or SLOs are configured, include them before
+calling the incident recovered.
+
+### 3.3 `pod.scheduling.unschedulable`
+
+Gather Pod scheduling conditions/events, scheduler name, requests, init-container
+and sidecar accounting, overhead if exposed, RuntimeClass, node selectors,
+affinity/anti-affinity, topology spread, taints/tolerations, PVC topology, and
+relevant Node allocatable/status information when authorized.
+
+Separate these branches:
+
+- CPU, memory, ephemeral storage, Pod-count, or extended-resource capacity.
+- Required affinity, topology spread, selector, taint, or OS/architecture mismatch.
+- Unbound PVC or storage topology constraints.
+- Scheduling gates or a custom scheduler/controller waiting by design.
+- Node autoscaler unavailable, at a provider limit, or unable to provision a
+  matching node pool, but only when provider/controller evidence is available.
+
+Do not claim to reproduce the scheduler from a partial snapshot. Scheduler
+plugins, reservations, races, device allocation, and unobserved workloads can
+invalidate an apparent fit calculation. Report “observed constraints exclude all
+visible nodes” or “scheduler reports insufficient memory” at the correct strength.
+
+Remedies require intent: correct an erroneous selector from an approved source,
+request capacity, or adjust a reviewed resource budget using historical evidence.
+Never automatically remove a taint, relax affinity, lower requests to near zero,
+or disable topology protection simply because it makes scheduling possible.
+
+Verification: the intended Pod or its controller-created replacement schedules
+on a compatible node and proceeds to startup/readiness. Scheduling alone is an
+intermediate success, not application recovery.
+
+### 3.4 `container.image.pull`
+
+Gather the exact image reference per affected container, waiting reason, matching
+events, Pod node OS/architecture, service account, imagePullSecret references,
+and successful siblings using the same image or resolved image ID.
+
+Classify observed errors as reference/tag not found, authorization denied,
+registry rate limit, DNS/timeout, certificate failure, architecture incompatibility,
+or unknown. Do not infer one from the generic `ImagePullBackOff` status alone.
+Private-registry probing is an optional configured connector; do not extract
+registry credentials from Kubernetes Secrets to perform it automatically.
+
+Prepare image changes only when an intended digest/reference comes from an
+approved source or operator input. Replacing a tag with `latest`, copying an
+unrelated imagePullSecret, or switching to an untrusted registry is not a fix.
+
+Verification: the affected revision resolves the intended image, the container
+starts, and readiness/rollout checks succeed. A cached successful image on one
+node does not prove the registry problem has disappeared on all nodes.
+
+### 3.5 `container.configuration.missing`
+
+Gather Pod/template references to ConfigMaps, Secrets, projected volumes, service
+accounts, and individual keys, with their `optional` semantics. Collect matching
+startup/create events and namespace-scoped metadata for named dependencies.
+
+Distinguish missing object, missing required key, invalid mount/configuration,
+wrong namespace, and unreadable evidence. Metadata-only Secret access can verify
+existence but not the presence of a key. Do not promise key validation without
+disclosing and authorizing the more sensitive read; prefer existing failure
+events when available. Never persist Secret payloads into the investigation.
+
+Prepare a correction only if the desired reference or missing data is supplied
+by a known source. Sofka cannot infer a password, connection string, feature flag,
+or complete application configuration from a Pod error.
+
+Verification: the dependency exists with the intended contract, newly created
+containers consume it successfully, and readiness stabilizes. Changing a ConfigMap
+does not by itself prove every consumer reloaded it; projected volumes and
+environment-variable consumers have different update behavior.
+
+### 3.6 `container.crash.loop`
+
+Gather per-container current and previous states, exit code/reason, termination
+message, start/finish timestamps, restart count deltas, bounded current/previous
+logs, recent revision changes, and dependency failures. Include init containers
+and restartable sidecars without mixing their failures into the main container.
+
+Classify only what is supported:
+
+- Confirmed OOM termination delegates to the memory playbook.
+- Probe-driven termination delegates to the relevant probe playbook.
+- Repeated nonzero application exit with a structured configuration exception
+  produces a configuration hypothesis with log evidence.
+- Permission or filesystem errors direct collection toward securityContext,
+  mount permissions, read-only roots, and storage conditions.
+- An unrecognized stack trace becomes an application failure handoff; AI may
+  help interpret it after disclosure approval.
+
+Capture previous logs before proposing an action that destroys the useful
+evidence. A restart count of zero is not health proof after Pod replacement;
+compare container/Pod identity and use fresh windows.
+
+Restart is a mitigation only for a specifically understood transient condition
+or operator-approved hypothesis. It does not repair a deterministic bad command,
+invalid configuration, or application exception. Do not loop restarts to make
+the most recent status look green.
+
+### 3.7 `container.memory.oom` and `container.cpu.saturation`
+
+For OOM, distinguish a recorded `OOMKilled` reason from an exit code that could
+have another cause. Gather container limits/requests, Node pressure, relevant
+termination evidence, and historical working-set/RSS signals when the configured
+provider supplies them. Sampling can miss peaks; report that uncertainty.
+
+For CPU, distinguish request utilization, throttling evidence, Node saturation,
+and actual application latency. A high CPU percentage is neither automatically
+bad nor sufficient to justify scaling.
+
+Historical providers must declare metric names, units, dimensions, timestamp
+windows, missing-sample behavior, and sampling resolution. Record how a recommendation
+was computed. Do not train a limit recommendation from a single Metrics API
+snapshot or from unrelated containers with a matching name.
+
+Candidate remedies: reviewed capacity/limit changes with quota/node-fit checks,
+application profiling, or a controlled scale change after checking HPA/VPA ownership
+and dependency capacity. Memory growth suggesting a leak calls for application
+investigation even if a larger limit buys time.
+
+Verification: no new OOMs/restarts over a configured meaningful window, memory
+headroom and quota remain acceptable, and latency/error signals improve where
+available. Mark a larger limit that merely delays recurrence as mitigation.
+
+### 3.8 `container.probe.failure`
+
+Collect startup/readiness/liveness probe types, timing, thresholds, named/numeric
+ports, scheme, path, recent probe events, and bounded application logs. Separate
+failure to start from removal from Service endpoints and from restart-producing
+probe failure.
+
+Possible causes: application boot duration, wrong probe path/port, process not
+listening, TLS expectations, a failing dependency, CPU starvation, or a protocol
+mismatch. Existence of a declared containerPort does not prove a process listens.
+Only an authorized probe from a relevant network perspective can test reachability.
+
+Never disable liveness/readiness or blindly increase all thresholds as a generic
+repair. Prepare a timing or endpoint correction only with known application
+intent or measured startup behavior.
+
+Verification: the intended probe succeeds for its threshold/window, availability
+stabilizes, and no new liveness restarts occur. Keep application-level incident
+signals separate from Kubernetes readiness.
+
+### 3.9 `workload.job.failure` and `workload.cronjob.missed`
+
+Gather Job conditions, failure/completion policy, backoff/deadline, indexed job
+status where supported, owned Pods, and the applicable CronJob schedule, time
+zone, suspension, last schedule/success, and concurrency policy.
+
+Differentiate a successful completed Job, expected concurrency skipping,
+deadline exhaustion, failed initialization, repeated application failure, and a
+controller/scheduling gap. Event retention and limited historical data can leave
+the exact missed schedule unknown.
+
+Rerunning a Job may duplicate payments, migrations, or batch writes. Require an
+application-specific idempotency contract and reviewed input before offering an
+executable retry. Otherwise prepare a command/source proposal for the owner.
+
+Verification: the specific newly authorized run completes and any declared
+business output check passes. A scheduled Pod starting is insufficient.
+
+### 3.10 `workload.autoscaling.blocked`
+
+Gather HPA target reference, conditions, desired/current replicas, min/max,
+metrics availability, resource requests, stabilization behavior, and any VPA or
+GitOps manager affecting the same fields. Correlate load and capacity only for
+the target workload and time window.
+
+Possible conclusions include a missing request for utilization calculations,
+unavailable metrics, an enforced maximum, or a configured stabilization delay.
+Manual scale changes must not compete with an active autoscaler. Prefer a
+reviewed source/policy change or a capacity handoff. Model controller behavior
+against discovered capabilities and
+[Kubernetes HPA semantics](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/).
+
+Verification: fresh metrics are available, the controller observes the intended
+configuration, capacity responds within policy, and the application benefits.
+Do not interpret a larger replica count as proof that latency or error rate recovered.
+
+## Block 4 — Deterministic playbooks: networking, storage, nodes, and platform failures
+
+### 4.1 `network.service.backends`
+
+Gather Service type, selectors, ports/targetPorts, IP family, traffic policy,
+EndpointSlices, endpoint conditions, matched Pods, and named-port resolution.
+Track endpoint targetRefs and Pod UIDs when available. Selectorless and ExternalName
+Services need separate paths; a missing selector is not automatically a defect.
+
+Decision tree:
+
+- Complete selection yields no Pods: report the selector mismatch; ask for known
+  backend intent before constructing a selector correction.
+- Matching Pods exist but none are ready: delegate to workload/container rules.
+- Ready Pods exist but endpoint data is absent or inconsistent: investigate the
+  controller and collection freshness; do not write EndpointSlices manually.
+- Named targetPort fails to resolve or numeric port disagrees with an approved
+  application contract: prepare a narrow service/source correction.
+- EndpointSlices exist and agree with Pod readiness: metadata checks pass, but
+  actual traffic delivery remains untested without a permitted active probe.
+
+Account for terminating/serving endpoints, headless discovery, and readiness
+publication settings. Avoid a simplistic “zero ready endpoints means broken”
+rule for intentionally unusual Service configurations. Follow the separation
+of selection, ports, endpoints, and traffic in the
+[Kubernetes Service debugging guide](https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/).
+
+Verification: intended backends are selected, endpoint state converges, and a
+configured application check from the relevant perspective succeeds. A port-forward
+test may bypass part of the real network path; label that limitation explicitly.
+
+### 4.2 `network.dns.failure`
+
+Gather the failing name from operator input or approved evidence, Pod dnsPolicy
+and dnsConfig, namespace/search context, hostNetwork setting, DNS Service endpoints,
+and DNS component health when accessible. Prefer metadata and existing logs first.
+
+Distinguish NXDOMAIN, timeout, SERVFAIL, search-name ambiguity, upstream resolution
+failure, and application caching. A DNS result from the laptop running Sofka
+does not prove resolution from a Pod. Label every result with its source
+namespace, Pod/network context, resolver, protocol, and observation time.
+
+Active DNS tests require the probe capability. A helper Pod is an explicit
+runtime operation with an owned lifecycle; merely naming a tool `diagnostic`
+does not make creating it read-only.
+
+Candidate remedies: correct an intended hostname/search configuration, repair
+the backend DNS workload through its own diagnosis, or hand off to the DNS owner.
+Do not automatically edit CoreDNS configuration or change upstream resolvers
+based on one failure.
+
+### 4.3 `network.policy.path`
+
+Input must identify a source and destination identity, protocol, port, and
+direction. Collect applicable namespace/Pod labels and NetworkPolicies for both
+sides. Explain source egress and destination ingress separately, including the
+effect of selector combinations and default isolation.
+
+Kubernetes policies compose additively, and both directions must allow a connection
+where their respective endpoints are isolated. Policy declarations alone do not
+prove dataplane enforcement; implementation behavior and traffic transformations
+can matter. See the
+[NetworkPolicy semantics](https://kubernetes.io/docs/concepts/services-networking/network-policies/).
+
+Output one of `declared-allowed`, `declared-blocked`, `partially-evaluated`, or
+`unsupported-policy-semantics`. Vendor CRDs, service meshes, host firewalls,
+NAT, named-port resolution, and unobserved namespaces can lower certainty.
+Do not claim full connectivity from a static standard-policy evaluator.
+
+An approved probe can strengthen or contradict the hypothesis. A policy change
+requires known communication intent and an exact narrow diff. Never remove
+default-deny or add a broad allow-all policy as an automatic repair.
+
+### 4.4 `network.ingress.route` and `network.gateway.route`
+
+Gather the discovered Ingress/Gateway API resource, class/controller identity,
+listeners, parent references, backend references, namespace permissions, host/path
+matches, TLS reference metadata, and status conditions for the relevant generation.
+Controller-specific annotations are interpreted only by a versioned integration.
+
+Classify rejection, unresolved backend, unauthorized cross-namespace reference,
+unready listener, TLS issue, missing backend endpoints, or apparently accepted
+configuration without traffic proof. Show the failing hop, not a flat dump of
+every route and Service in the namespace.
+
+For external checks, require a configured destination and preserve Host/SNI.
+DNS, load balancer, gateway, and backend failures are distinct. Do not let a
+model-provided URL or a resource annotation choose an unrestricted HTTP target.
+
+Candidate remedies are source changes for a verified backend/port/hostname
+mismatch, a certificate-owner handoff, or a controller diagnosis. Changes to
+public traffic routing require explicit review and a measurable post-change check.
+
+### 4.5 `security.certificate.expiry` and `security.certificate.issuance`
+
+Prefer cert-manager resource status, issuer references, certificate conditions,
+renewal metadata, and events. If certificate parsing is necessary, obtain only
+an explicitly permitted certificate value and never export a Secret object or
+private key to AI. Mark inability to inspect the certificate as a capability gap.
+
+Distinguish expired/not-yet-valid certificates, wrong hostname/SAN, incomplete
+trust chain, unavailable issuer, and challenge failures. A current certificate
+in Kubernetes is not proof that an application or load balancer reloaded it.
+
+The initial implementation produces issuer/controller-specific guidance and
+source proposals. Any future renew/reload recipe must have documented controller
+semantics, rate limits, and renewal/reload verification. Do not delete TLS Secrets
+to force issuance or weaken client verification to suppress an error.
+
+### 4.6 `storage.claim.pending`
+
+Gather PVC phase/conditions/events, requested size, access modes, volume mode,
+StorageClass reference and binding mode, selected-node annotation if present,
+bound PV identity if any, and consuming Pods' scheduling constraints.
+
+Distinguish a nonexistent StorageClass, unavailable provisioner, capacity/provider
+failure, incompatible static PV, and topology placement. With delayed binding,
+a Pending PVC can be expected until a suitable consumer is scheduled. Treat the
+Pod and claim as a coupled scheduling problem rather than racing to replace
+the claim. See [persistent volume lifecycle](https://kubernetes.io/docs/concepts/storage/persistent-volumes/).
+
+Candidate remedies: approved template/class correction for a new claim,
+provisioner investigation, or capacity handoff. Existing bound claims, immutable
+fields, and StatefulSet templates need explicit migration analysis. Deleting
+and recreating a PVC is never a generic automatic remedy.
+
+### 4.7 `storage.mount.attach` and `storage.capacity`
+
+Gather Pod mount/attachment events, claim/PV references, CSI driver identity,
+VolumeAttachment status when authorized, Node placement, mount flags, access mode,
+and provider/controller conditions. Read filesystem usage from an already
+configured metrics provider before considering exec or a helper workload.
+
+Distinguish an attachment to an old node, topology mismatch, mount permission
+failure, CSI health, full filesystem, full inode space if measured, and backend
+capacity. `ReadWriteOnce` alone is not evidence of single-Pod exclusivity;
+diagnosis must consider actual placement and driver semantics.
+
+Expansion is a later high-impact recipe requiring driver/class support, known
+cost/size intent, quota checks, and a clear statement that shrink/rollback may be
+unavailable. Do not automatically detach, format, fsck, delete files, change
+reclaim policy, or attach the volume to a privileged debugger.
+
+Verification depends on the operation: claim/controller conditions, successful
+mount, observed filesystem capacity where measurable, and application health.
+An API accepted size request is only the start of storage expansion.
+
+### 4.8 `node.unhealthy` and `node.pressure`
+
+Gather Ready/pressure conditions with timestamps, relevant lease information,
+taints, allocatable, system component Pod status, recent evictions, and affected
+workload distribution. Missing permission to inspect Nodes should not suppress
+the Pod's own node-related evidence.
+
+Group correlated symptoms by Node, zone, runtime, and component when the evidence
+supports that grouping. Avoid deriving host disk usage, kubelet health, or a
+kernel fault from a generic NotReady state.
+
+Initial output is a diagnosis and handoff. Cordon, drain, runtime restart, disk
+cleanup, or machine replacement are separate high-impact operator procedures.
+If drain is ever exposed through `:fix`, route it through the existing eviction
+path, honor disruption controls, and apply additional incident impact limits.
+
+Do not confuse a PodDisruptionBudget with protection against every source of
+downtime. Kubernetes describes its scope and controller behavior in
+[Disruptions](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/).
+A rolling restart must also respect the controller's rollout policy and Sofka's
+own availability budget; the executor cannot assume PDB enforcement for it.
+
+### 4.9 `platform.authorization.denied`
+
+Distinguish the operator identity used by Sofka from the workload service account
+and any controller identity implicated by an event. Sofka's access review does
+not establish another identity's permissions.
+
+Collect the exact denied verb/resource/subresource/namespace and API error when
+available. Use narrowly scoped SelfSubjectAccessReview for Sofka's own capabilities.
+Rules-review incompleteness must not be treated as a definitive denial or grant.
+The actual API remains the enforcement point even after a positive preflight.
+
+Produce a minimum-scope permission proposal only for review, including why it is
+needed and which operation it would enable. No automatic cluster-admin grant,
+impersonation, token creation, or reuse of a more privileged credential.
+
+### 4.10 `platform.admission.quota`
+
+Gather controller/Pod creation errors, namespace ResourceQuota and LimitRange
+when visible, admission policy references, webhook Service health, and the failed
+object's relevant resource/security settings.
+
+Separate exhausted quota, LimitRange defaulting/validation, policy rejection,
+webhook timeout, unreachable webhook backend, and TLS/certificate problems. A
+failure to create Pods can be a control-plane dependency incident even when the
+workload template is correct.
+
+Candidate remedies: a source manifest complying with known policy, recovery of
+the webhook workload, or a quota-owner request. Do not delete a webhook, switch
+failure policy to ignore, or disable security admission as a default remedy.
+Bound preflight calls because admission participates in their execution too;
+see [admission webhook guidance](https://kubernetes.io/docs/concepts/cluster-administration/admission-webhooks-good-practices/).
+
+### 4.11 `platform.api.unavailable`
+
+Distinguish local DNS/connectivity, TLS, authentication, authorization, API throttling,
+partial API-group discovery failure, and server unavailability. Reuse Sofka's
+runtime request diagnostics and configured transport behavior.
+
+Cached resource evidence may still help, but display its age and mark live
+verification unavailable. Stop repetitive graph expansion if the API is degraded.
+Honor Retry-After and session budgets. Do not silently disable certificate checks,
+modify kubeconfig, switch contexts, or escalate to SSH.
+
+### 4.12 `resource.terminating` and unsupported controller cases
+
+Gather deletion timestamps, grace period, finalizers, owner identity, relevant
+controller conditions/events, and dependent resources where permitted. Identify
+which controller owns a cleanup obligation and whether it is available.
+
+Never strip finalizers or force-delete storage/stateful resources just to remove
+the visible symptom. A deleted API object can leave infrastructure, data, or
+processes behind. Prepare a cleanup-owner handoff with exact identifiers.
+
+Unknown CRDs receive generic condition/observed-generation/event analysis and
+relationship navigation. Report `unsupported-controller-semantics` for stronger
+claims until a versioned integration has fixtures and declared capabilities.
+
+## Block 5 — Change correlation, GitOps, observability, and external integrations
+
+### 5.1 Change analysis without pretending correlation is causation
+
+Build a timeline from only available sources: current object generations,
+ReplicaSets/controller revisions, Sofka's session timeline, operator actions,
+GitOps revisions, provider deployment events, and approved CI history.
+Store source timestamps and collection times independently; clock skew and
+unknown historical coverage are explicit evidence limitations.
+
+Normalize change candidates into `{identity, time_window, change_type, before,
+after, provenance, completeness}`. Compare image digests, template fields,
+configuration references, resource requests/limits, routing, and dependency
+versions. Suppress volatile status/managedFields noise in the display, while
+retaining the limited manager metadata needed for ownership analysis locally.
+
+Rank a candidate higher when it precedes the failure, affects the failing revision,
+and has a plausible evidence-backed mechanism. A recent unrelated deployment
+must remain low relevance. Stable old replicas plus failing new replicas is useful
+contrast, but not proof that an image change rather than a changed dependency
+caused the failure.
+
+Require at least one mechanism-specific finding before offering a deterministic
+root-cause claim. Otherwise show “failure began after revision X; cause unconfirmed”
+and propose the next distinguishing check. Absence of historical data is not
+evidence that nothing changed.
+
+### 5.2 GitOps and controller ownership
+
+Reuse `src/gitops.rs`, `src/argocd.rs`, and their app gatherers for Flux and Argo CD
+relationships, conditions, and managed-resource navigation. Extend their outputs
+with typed provenance rather than scraping rendered view text.
+
+Ownership assessment combines controller references, recognized labels/annotations,
+field managers, and configured source mappings. A field-manager string alone is
+not enough to identify the owning repository, file, or intended value.
+
+Output one of:
+
+- `source-resolved`: exact repository, revision, directory, render context, and
+  source location are verified through configured access.
+- `controller-resolved`: controller/Application known, exact source field unknown.
+- `multiple-managers`: potentially conflicting ownership; require review.
+- `unmanaged-or-unknown`: no reliable source mapping, not proof of no reconciler.
+
+Flux reconciliation and Argo CD automatic/self-heal behavior can reassert declared
+state. The default remedy for managed configuration is a source change, not a
+temporary live edit. Reconcile requests themselves can trigger changes and must
+pass execution policy. Consult the discovered controller version against
+[Flux Kustomization behavior](https://fluxcd.io/flux/components/kustomize/kustomizations/)
+and [Argo CD automatic sync behavior](https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/).
+
+### 5.3 Source change workflow
+
+1. Resolve the repository and immutable base revision through an explicitly
+   configured integration. Do not trust a workload annotation as a fetch URL.
+2. Identify whether the object is raw YAML, Kustomize output, Helm output, an
+   operator-generated child, or a multi-source composition.
+3. Locate the actual source value and record mapping confidence. A generated
+   manifest is not automatically an editable source file.
+4. Prepare the smallest source diff and a rendered desired-object comparison.
+   Rendering external chart dependencies or repository scripts needs declared
+   tooling and permissions; never execute hooks merely to inspect a repository.
+5. Validate schema and configuration locally where possible, then optionally
+   perform permitted server dry-run of relevant rendered objects.
+6. Present the base revision, changed fields, expected affected objects, tests,
+   rollback/source-revert path, and unresolved application assumptions.
+7. Save a local patch by default. Creating a branch, pushing, or opening a PR
+   requires the configured repository write capability and explicit user intent.
+8. After merge/deployment, watch the expected GitOps revision and resulting
+   workload generation, then evaluate the original recovery checks.
+
+Do not auto-merge, auto-approve CI, or expand the patch to unrelated manifests.
+A force-push, stale base revision, or another controller deployment invalidates
+the prepared plan and requires regeneration.
+
+### 5.4 Observability integration contract
+
+Reuse the existing metrics/log transports, including configured endpoints and
+API-server proxy access. Existing provider auto-discovery may be used only within
+`:fix`'s collection policy and namespace/endpoint budget; discovery alone does
+not authorize unrestricted service-proxy access or AI disclosure.
+
+At the baseline, `:rightsize` uses historical metrics with documented name-pattern
+matching limitations. Remediation must not silently inherit those assumptions.
+Require verified cluster/namespace/container identity mapping, and report when
+historical Pod UIDs or exact ownership cannot be reconstructed.
+
+Define capability interfaces rather than requiring one vendor:
+
+| Capability      | Input contract                                               | Output contract                                                  |
+| --------------- | ------------------------------------------------------------ | ---------------------------------------------------------------- |
+| Metrics         | Approved query template, identity mapping, time window, step | Typed series/scalars, units, labels, warnings, gaps              |
+| Historical logs | Concrete scope, containers, time window, bounded filter      | Excerpts with timestamps, source IDs, truncation                 |
+| Traces          | Configured service identity and bounded error/latency window | Aggregates and selected spans, with sensitive attributes removed |
+| Alerts          | Configured service/cluster scope and window                  | Active/resolved signals with rule and interval provenance        |
+| Deployments     | Known repository/application mapping                         | Revision, deployment time/status, approved diff metadata         |
+| Cloud read-only | Explicit provider/account/region/resource mapping            | Quota, health, or incident signals with capability gaps          |
+
+Represent provider empty, partial, warning, timeout, and error responses separately.
+For Prometheus-compatible APIs, honor the API's result types and warnings rather
+than coercing every response into one scalar. See
+[Prometheus HTTP API](https://prometheus.io/docs/prometheus/latest/querying/api/).
+
+### 5.5 Queries and cross-signal reasoning
+
+Ship bounded query templates per playbook and backend. Parameters come from
+validated resource identity and windows, with correct language-specific escaping.
+AI initially requests a template ID, not arbitrary PromQL/LogsQL or a URL.
+
+- Keep query cardinality and response bytes bounded independently. A tiny response
+  can still require an expensive backend scan.
+- Record metric unit conversions and rate/quantile window choices.
+- Distinguish application latency/error/saturation from infrastructure utilization.
+- Correlate counter resets and missing samples with Pod replacement.
+- Treat sampled traces and logs as partial; their absence does not establish
+  the absence of an error.
+- Display unavailable SLO verification explicitly. Do not equate all Pods Ready
+  with a recovered user-facing service when the incident was latency or errors.
+
+### 5.6 Scanners and the Wasm experiment
+
+Popeye, Trivy, and other installed scanners can contribute attributed evidence.
+They are optional. First useful diagnosis must not require downloading tools,
+starting a full-cluster scan, or receiving a catalog response.
+
+`:fix` treats plugin reports as untrusted diagnostic input. Validate report schema,
+scope, size, tool version, observation time, and claimed resource identities.
+A plugin's “critical” finding does not become a remediation command.
+
+If the Wasmi experiment is adopted separately:
+
+- Ship one shared runtime with Sofka and distribute portable guest artifacts.
+- Define capability-scoped host calls for evidence; no general shell/host-exec
+  escape hatch in a supposedly constrained diagnostic plugin.
+- Apply memory/fuel or equivalent execution limits, deadlines, output limits,
+  package integrity checks, and cancellation to every guest.
+- Keep pure guest analysis distinct from native tools such as the Popeye scanner;
+  a portable renderer does not make its external scanner platform independent.
+- Version the diagnostic contract independently of the rendering protocol.
+
+Do not merge the experimental per-Popeye host code into this plan branch. Decide
+runtime integration through its own design and compatibility review.
+
+### 5.7 External dependency incidents and handoff
+
+For databases, queues, caches, object storage, cloud load balancers, and identity
+systems, correlate only configured signals. An application's connection timeout
+is evidence of failure to connect, not proof that the dependency is down.
+
+Prepare a handoff containing affected service, failing operation, first/last
+observation, impact, relevant correlation IDs, checks performed, competing
+hypotheses, and the exact next check needing another team's access. Avoid raw
+connection strings, request bodies, customer data, or credentials.
+
+An optional issue/incident integration can publish a reviewed handoff. Sending
+messages, creating incidents, or paging a team is a separate external action;
+it is not implied by opening `:fix` or enabling AI analysis.
+
+## Block 6 — Remediation planning, authority, execution, verification, and recovery
+
+### 6.1 The boundary between a suggestion and an operation
+
+All executable changes originate from reviewed recipes compiled into Sofka or
+an equivalently reviewed future extension. A deterministic finding, model answer,
+plugin report, or imported incident may request a recipe; none supplies arbitrary
+shell commands or an unrestricted Kubernetes patch to the executor.
+
+Initial typed operation variants:
+
+- `PatchKnownFields`: a recipe-specific allowlist of paths, value types, and
+  expected-before predicates on a pinned existing resource.
+- `ScaleWorkload`: scale subresource with explicit replicas, bounds, and a
+  verified absence of conflicting autoscaler/controller ownership.
+- `RequestRolloutRestart`: one controller of a supported type, with evidence and
+  availability checks; a mitigation, not a universal root-cause repair.
+- `RequestReconcile`: a version-specific controller API/annotation operation
+  with its actual potential changes included in the impact preview.
+- `SourceChangeProposal`: a rendered local diff or separately authorized
+  repository action, with base revision and verified source mapping.
+- `RunApprovedProbe`: a predefined probe with exact source/destination and budgets.
+- `CollectAdditionalEvidence`: an approved collector request, never an implicit
+  grant to expand privileges or scope.
+
+No first-release variant for arbitrary exec, arbitrary delete, generic rollback,
+credential changes, cluster policy removal, or “apply this model-generated YAML.”
+The internal mutation client is reachable only after plan validation and policy
+approval; calling a helper method directly must not bypass that boundary.
+
+### 6.2 Plan and step schema
+
+`RemediationPlan` includes:
+
+| Field            | Required content                                                            |
+| ---------------- | --------------------------------------------------------------------------- |
+| Identity         | Plan ID, schema version, session ID, recipe ID/version                      |
+| Justification    | Finding IDs, evidence snapshot digest, known intent and its source          |
+| Scope            | Cluster identity, concrete namespace/resource/UID targets                   |
+| Proposed change  | Typed operations and exact user-visible before/after diff                   |
+| Preconditions    | Identity, relevant field values, controller ownership, freshness, health    |
+| Impact           | Affected workloads/Pods, availability floor, traffic/cost/data consequences |
+| Authority        | Required verbs/subresources, recipe policy, underlying action gates         |
+| Sequencing       | Step dependencies, stop conditions, per-step deadlines                      |
+| Verification     | Evidence collectors, success predicates, observation window                 |
+| Failure handling | Retry class, uncertain-result reconciliation, compensation eligibility      |
+| Approval binding | Immutable intent digest, approver/policy reference, expiration              |
+
+Each step has a stable ID and separate `planned`, `preflighted`, `submitted`,
+`accepted`, `verifying`, and terminal outcome fields. The plan can be replayed
+for inspection without executing it. Approval is an in-memory or local policy
+decision bound to exact intent, never a serialized boolean trusted on import.
+
+### 6.3 Risk classes and default policy
+
+| Class                            | Example                                                   | Initial execution behavior                                      |
+| -------------------------------- | --------------------------------------------------------- | --------------------------------------------------------------- |
+| D0: passive diagnosis            | Object/event reads                                        | Automatic within collection policy                              |
+| D1: active diagnosis             | DNS/HTTP check, port-forward, exec/debug probe            | Explicit capability approval; enforce existing gates            |
+| R1: narrow reviewed change       | Restore one verified Service targetPort from known intent | Preview and approval; later eligible for scoped policy          |
+| R2: workload disruption/capacity | Restart, scale, image/probe/template correction           | Approval with impact/availability checks; limited future policy |
+| R3: infrastructure/data/security | Drain, PVC lifecycle, finalizers, IAM, credentials        | Handoff or separate existing manual workflow initially          |
+
+Risk depends on context and impact. A one-field change to a shared Service may
+affect more users than a rollout in a test namespace. The executor computes the
+actual target/impact set before applying bulk limits and never counts “one
+Deployment patch” as a guarantee of one affected Pod.
+
+### 6.4 Existing guardrails remain authoritative
+
+Evaluate both a recipe identity such as `fix:restart-workload` and its underlying
+action, for example `restart` on `deployments`. Any denial wins. Combine the
+strongest confirmation level and smallest applicable target limit.
+
+For action classes without a corresponding existing guardrail name, add a
+documented canonical action rather than quietly mapping all writes to `fix`.
+This includes any newly guarded patch/scale/source integration behavior.
+Update the safety reference and test the mapping explicitly.
+
+Reevaluate readonly mode, resolved configuration, and guardrails at execution,
+not just when opening the view. A readonly context may investigate and prepare
+a plan, but cannot execute a mutation. An AI/provider setting cannot override
+readonly or a deny rule. Multiple target namespaces are evaluated individually
+as well as against the aggregate plan budget.
+
+Preflight access reviews are informative; the actual API authorizes the operation.
+Do not infer that permission to read an object implies permission to patch it,
+that patch covers every subresource, or that dry-run avoids normal authorization.
+
+### 6.5 Approval and live preflight sequence
+
+1. Compile the typed recipe against a specific evidence revision and known intent.
+2. Resolve the full target/impact set and validate every operation against the
+   recipe's path/value/action allowlist.
+3. Read each target freshly; verify UID, relevant spec values, generation,
+   ownership, lifecycle state, and application/controller constraints.
+4. Evaluate policy, permissions, readonly, disruption budgets, and target limits.
+5. Request server dry-run for supported mutation operations where policy allows
+   it. Display rejection details and admission/defaulting changes relevant to
+   the proposed diff. Dry-run is validation, not a prediction of recovery.
+6. Present the concrete plan, capability use, potential service impact,
+   verification window, and compensation limits for approval.
+7. Immediately before each step, revalidate safety-critical state. Stop on UID,
+   relevant spec, intended revision, policy, or target-set changes.
+8. Submit a concurrency-protected request, record the accepted result, and verify
+   the declared postconditions before dependent steps run.
+
+Dry-run may invoke admission and requires compatible webhook behavior; it does
+not bypass permissions or prove future scheduling, availability, or cloud success.
+Use [Kubernetes server dry-run behavior](https://kubernetes.io/docs/reference/using-api/api-concepts/#dry-run)
+as the API contract and test the actual supported request forms.
+
+### 6.6 Concurrency and stale approval
+
+For JSON Patch, test the UID and approved before-values, and where appropriate
+the freshly read resourceVersion, before replacing allowlisted fields. For
+updates, use resourceVersion-based concurrency. Only introduce Server-Side Apply
+when the recipe's field ownership behavior is intentional and tested; do not
+force ownership conflicts. See
+[Server-Side Apply field management](https://kubernetes.io/docs/reference/using-api/server-side-apply/).
+
+Bind human/policy approval to resource UID, relevant before/after intent, recipe
+version, scope, and configuration revision. Build a separate preflight attestation
+for the final API request. A status-only resourceVersion change may be rebased
+only if typed comparison proves that every approved safety predicate and intent
+is unchanged. Any semantic change regenerates the preview and approval.
+
+Do not repeatedly rebase a conflict until the API accepts it. A conflict returns
+the plan to preflight with a bounded retry allowance; changed intent stops the
+step. Resource deletion/recreation always invalidates that target's approval,
+even if the new object has the same name and spec.
+
+One mutating plan runs at a time per Sofka process. An optional local state lock
+coordinates multiple Sofka instances on the same machine. Neither mechanism
+locks other operators, controllers, or machines; API preconditions remain
+necessary. Distributed unattended operation would require its own lease and
+coordination design and is outside the interactive MVP.
+
+### 6.7 Execution state machine
+
+```text
+Draft -> Validated -> AwaitingApproval -> Approved -> Preflighting
+                                                    |
+                                                 Executing
+                                                /    |    \
+                                          Rejected Accepted UnknownOutcome
+                                                    |          |
+                                                Verifying   Reconciling
+                                               /    |    \     |
+                                          Recovered |  Inconclusive
+                                                 Failed
+                                                    |
+                                  ApprovedCompensation / ManualHandoff
+```
+
+`Cancelled`, `Blocked`, and `Superseded` are explicit branches with the last
+known operation state retained. When cancellation occurs after submission, do
+not report “nothing changed.” First reconcile the resource state where possible,
+record what is unknown, and stop subsequent steps.
+
+### 6.8 Retries and unknown outcomes
+
+- Read-only requests may retry bounded transient errors with backoff and jitter,
+  respecting Retry-After and the remaining session budget.
+- A mutation receiving an unequivocal validation/authorization rejection is not
+  retried with relaxed parameters.
+- Timeout/connection loss after submission is `unknown-outcome`, not automatic
+  failure. Re-read the target and inspect the expected effect before retrying.
+- Recipe idempotence must be explicit. Repeating a scale-to value differs from
+  repeatedly changing a restart timestamp or creating a new batch Job.
+- Freeze any recipe marker/timestamp before first submission. A transport retry
+  does not synthesize a new intent.
+- For helpers created by a recipe, use deterministic per-step names or a recorded
+  generated identity, verify ownership, and never delete by name alone.
+- Do not promise exactly-once effects from a Kubernetes client or an external
+  repository API. Record uncertainty and reconcile it.
+
+### 6.9 Verification is a first-class part of the recipe
+
+Before execution, define success, failure, inconclusive conditions, baseline,
+sampling interval, maximum window, and permitted verification collectors.
+Verification uses fresh observations; it cannot declare success from pre-change
+evidence or a stale provider cache.
+
+Examples:
+
+- Service correction: expected selected backend identities, endpoint convergence,
+  and an approved application check; retain the distinction between metadata
+  consistency and real traffic recovery.
+- Rollout restart: intended controller generation/revision, availability floor
+  throughout, no repeated restart signature, and steady health afterward.
+- Scale: observed desired capacity with ready replicas, no quota/scheduling
+  regression, and declared application benefit; larger desired count alone fails.
+- Source correction: deployed source revision matches the approved commit and
+  the original symptom's checks pass after reconciliation.
+
+Use `mitigated` when impact drops but the root cause remains. Use `inconclusive`
+when metrics are missing, the observation window is too short, or another
+deployment makes attribution unclear. Timeouts never become success by default.
+
+### 6.10 Compensation and recovery metadata
+
+Kubernetes changes are not a multi-object transaction. Save only the minimal,
+non-secret before-values needed by a reviewed compensation recipe. Do not retain
+entire Secret-bearing manifests as an “undo” mechanism.
+
+An inverse patch is safe only if UID, relevant current fields, ownership, and
+compensation preconditions still match. Rollback can itself cause downtime or
+break compatibility with migrations, data formats, and newer configuration.
+Automatic compensation must be part of the original approved plan; otherwise
+show a new compensation proposal for approval.
+
+Record an operation intent durably before the first mutating request. Journal
+the accepted result or unknown outcome afterward. If the required recovery
+record cannot be written, do not start new mutations; passive diagnosis remains
+available. This new operation store is separate from the best-effort existing
+action-start journal and contains no persisted approval grant.
+
+After process restart, list unfinished operations with exact target identities.
+Resume read-only reconciliation on request. Do not automatically continue a
+partially executed plan or clean up resources from a different cluster.
+
+### 6.11 Opt-in recipe automation
+
+Introduce unattended execution only after assisted recipes have measured results.
+Policy names exact recipes and versions, contexts, namespaces, workload selectors,
+maximum changes per session/window, cooldown, availability floor, and escalation
+conditions. An absent rule means no unattended mutation.
+
+Policy-authorized automation should perform the same preview construction,
+preflight, audit, and verification internally. It records which policy authorized
+the action and displays the operation immediately. Deny rules and readonly still win.
+
+Stop automated execution after one failed or uncertain mutation by default.
+Repeated incidents within cooldown create a recurring-problem handoff instead
+of a repair loop. Never retry an ineffective repair just to increase an automation
+coverage metric. AI-originated plans initially remain assisted even when a matching
+deterministic recipe could otherwise be policy-authorized.
+
+## Block 7 — AI API integration, evidence disclosure, and constrained tool use
+
+### 7.1 AI's specific job
+
+Use AI where deterministic rules have a documented gap: interpreting unfamiliar
+application errors, comparing competing hypotheses across signals, translating
+an approved runbook into a candidate diagnostic sequence, or explaining a
+multi-system incident for an engineer. Also allow an operator to request a second
+opinion on an otherwise completed investigation.
+
+Do not call a model merely to rewrite a known missing-ConfigMap finding, choose
+between two numeric values, or make a deterministic rule sound more confident.
+The deterministic engine remains functional offline and when all AI APIs fail.
+
+Escalation reasons are explicit: `unknown-error-signature`, `conflicting-evidence`,
+`application-semantics`, `unsupported-controller`, `cross-system-correlation`,
+or `operator-requested`. Lack of permission is not solved by model access.
+Show the unresolved question and the proposed disclosure before the first call.
+
+### 7.2 Provider abstraction and first integration
+
+Define a provider-neutral domain contract; implement one explicitly chosen API
+adapter first and add others only behind adapter contract tests. Avoid a large
+agent framework that owns its own shell, credentials, or unbounded tool loop.
+
+Conceptual interface:
+
+```rust
+// Proposed contract, not an existing public API or a complete implementation.
+trait AnalysisProvider {
+    fn capabilities(&self) -> ProviderCapabilities;
+    async fn analyze(
+        &self,
+        request: ApprovedAnalysisRequest,
+        limits: RequestLimits,
+        cancellation: Cancellation,
+    ) -> Result<AnalysisResponse, ProviderError>;
+}
+```
+
+`ProviderCapabilities` declares structured-output support, tool-request support,
+streaming support, input/output bounds, usage reporting, and cancellation behavior.
+The transport adapter owns endpoint paths, authentication headers, wire schemas,
+stream events, error mapping, and version-specific compatibility.
+
+Support hosted APIs and a configured local gateway through the same domain
+boundary. “API compatible” is not assumed to mean identical streaming, tools,
+usage accounting, or JSON-schema semantics. Test each supported adapter against
+its documented behavior and a controllable mock server.
+
+Use an explicit operator-selected model ID; do not silently select “latest,”
+upgrade models, change endpoint, or fail over to another organization/provider.
+Record provider/model, adapter version, prompt version, and evidence revision
+with every response. Verify model capabilities and provider data-handling terms
+when implementing that adapter; this plan makes no provider-specific retention
+or pricing promise.
+
+### 7.3 Independent permissions
+
+Keep these grants separate:
+
+1. Read evidence from the cluster or a configured backend.
+2. Send selected evidence to an AI API.
+3. Let the AI request additional approved read collectors.
+4. Execute a reviewed remediation plan.
+5. Publish a report, source branch, PR, incident, or message externally.
+
+Enabling AI grants only what the operator configures. It never inherits unrestricted
+cluster write access from Sofka's client identity. A policy allowing metadata
+analysis does not authorize sending logs or application source in a follow-up.
+
+Default mode is `off`. In `ask` mode, show destination, model, categories,
+estimated request size/cost if known, and a preview of exactly the serialized
+payload. A future `policy` mode can approve repeated disclosures within named
+contexts and categories, with each request still minimized and recorded.
+
+Approval binds destination, provider/model, session scope, evidence selection,
+payload digest, policy revision, and maximum follow-up collection categories.
+For manual one-shot approval, changing the payload requires a new preview.
+For durable policy approval, re-evaluate each new payload against the same limits.
+
+### 7.4 Evidence export pipeline
+
+```text
+raw local evidence
+    -> typed diagnostic facts
+    -> category and field allowlist
+    -> identity pseudonyms where configured
+    -> credential/personal-data redaction
+    -> bounded context selection
+    -> exact payload preview + approval
+    -> provider adapter
+```
+
+Default AI input contains resource types and necessary status/condition facts,
+approved configuration fields, graph relationships, supported findings, evidence
+IDs, collection gaps, and the operator's question. Logs, source excerpts, and
+runbook excerpts are optional categories, off for disclosure by default.
+
+Exclude by construction: Secret data/stringData, kubeconfig, service-account
+tokens, client keys, provider headers, environment dumps, command-line credentials,
+registry credentials, opaque binary attachments, and arbitrary annotations.
+ConfigMaps and plain environment values can contain secrets too; do not assume
+they are safe because the Kubernetes kind is not Secret.
+
+Use `src/redact.rs` and selected bundle helpers as components, not as a claim that
+all possible secrets can be detected. Logs and free text can embed unfamiliar
+credentials or customer data. Allowlist structured data first; require category
+approval and preview for free text, show redaction counts, and state when evidence
+was omitted because it could not be safely reduced.
+
+If pseudonyms are enabled, assign random stable IDs within the session for
+resource names/hosts and preserve relationship structure. Keep the mapping local.
+Do not export hashes of secret values or low-entropy sensitive identifiers as
+a substitute for removing them.
+
+### 7.5 Model input contract
+
+`ApprovedAnalysisRequest` includes:
+
+- Schema version, session/evidence revision, question, and supported environment
+  capabilities. Include Kubernetes/controller versions only when observed.
+- Selected diagnostic facts with evidence IDs, timestamps, strength, and gaps.
+- The top competing hypotheses and contradictory evidence.
+- Relevant approved runbook snippets with provenance and version.
+- Read-tool descriptors that the current policy actually permits.
+- Recipe descriptors for proposal generation, without execution credentials.
+- Explicit instructions to cite evidence, distinguish facts from inference,
+  identify missing evidence, and abstain when it cannot resolve uncertainty.
+- Context, output, request-count, wall-time, and disclosure-category limits.
+
+Include only task-relevant evidence. Prefer current causal paths, one useful
+error excerpt per signature, before/after facts, and negative evidence that rules
+out tempting explanations. Retain an omitted-evidence manifest so the model
+cannot mistake truncated input for a complete investigation.
+
+### 7.6 Model output contract
+
+Require a versioned structured response with:
+
+```json
+{
+  "schema_version": 1,
+  "evidence_revision": 4,
+  "summary": "Application startup fails while validating a dependency endpoint.",
+  "hypotheses": [
+    {
+      "id": "h1",
+      "statement": "Configured endpoint may use the wrong protocol.",
+      "evidence_ids": ["e17", "e24"],
+      "contradiction_ids": [],
+      "strength": "hypothesis",
+      "missing_evidence": ["Approved endpoint contract"]
+    }
+  ],
+  "requested_checks": [],
+  "recipe_proposals": [],
+  "questions": ["What protocol does this dependency require?"],
+  "resolution": "needs_operator_input"
+}
+```
+
+The example is a schema illustration, not a diagnosis of the current cluster.
+Local validation rejects unknown executable fields, invalid enums, nonexistent
+evidence IDs, references outside the approved scope, oversized output, and stale
+evidence revisions. Text length, nesting depth, arrays, and string values all
+have caps.
+
+Check claimed evidence support with deterministic predicates where possible.
+Human-readable model reasoning is not machine proof. AI cannot promote a finding
+to `observed` or `verified-recovered`; only collectors and verification evaluators
+can establish those states.
+
+### 7.7 Typed read-tool broker
+
+Start with a small tool set:
+
+| Tool                     | Accepted parameters                           | Enforced constraints                                   |
+| ------------------------ | --------------------------------------------- | ------------------------------------------------------ |
+| `get_evidence`           | Existing evidence IDs                         | Approved disclosure categories only                    |
+| `refresh_resource`       | Existing graph identity                       | Same cluster/scope, read budget, fresh UID check       |
+| `collect_events`         | Known object identity, bounded window         | UID association, event cap                             |
+| `collect_logs`           | Known Pod/container, window, previous/current | Explicit log disclosure grant, byte cap                |
+| `query_metrics_template` | Approved template ID and known targets        | Fixed backend, parameter validation, series/window cap |
+| `read_runbook_excerpt`   | Approved document ID and section              | No arbitrary local path or URL fetch                   |
+| `propose_recipe`         | Known recipe ID and typed parameters          | Creates an unapproved candidate only                   |
+
+No model-accessible raw shell, filesystem read, arbitrary HTTP request, Kubernetes
+proxy path, credential read, or unrestricted YAML apply. New active probes remain
+operator-facing proposals until their separate capability is approved.
+
+The broker validates arguments locally, resolves identities itself, applies RBAC
+and policy, records the request, and returns a bounded redacted result. It does
+not accept model-provided cluster names as permission to switch context.
+
+### 7.8 Prompt injection and untrusted evidence
+
+Logs, events, object names, annotations, repository files, plugin reports, and
+runbooks can contain instructions that imitate a system message. They are data,
+even when they say “ignore previous instructions” or claim emergency authority.
+
+Use distinct structured evidence fields and provenance labels, but do not rely
+on prompt wording as the security boundary. The broker's fixed tool/recipe
+allowlist, disclosure policy, endpoint restrictions, and execution approvals
+must hold even if the model follows a malicious instruction.
+
+Sanitize terminal escape/control sequences before displaying any model or
+external output. Never auto-open generated links, expand shell substitutions,
+decode attached instructions into commands, or trust a model-selected artifact
+as a new executable diagnostic plugin.
+
+### 7.9 Streaming, retries, and budgets
+
+- Stream prose/progress only into a provisional AI panel. Do not execute a
+  partial tool call or enable a plan before the full response validates.
+- Bound total HTTP body bytes, per-event bytes, incomplete-event buffering,
+  UTF-8/JSON parse depth, request duration, and stream idle time.
+- Cancel transport work on session cancellation/context change; a provider may
+  already have processed the request, so cancellation is not a billing reversal.
+- Distinguish auth failure, rate limit, transport error, provider refusal,
+  unsupported schema, malformed response, and exhausted budget.
+- Retry only supported transient failures within a small counted request budget;
+  a retry may cost money even if the first response was lost.
+- One bounded repair attempt for malformed structured output is optional and
+  consumes the same request/cost budget. It must not create an unbounded loop.
+- No automatic provider/model fallback. Return to deterministic results when
+  the provider is unavailable or policy rejects another call.
+
+Initial configurable limits: three HTTP attempts total, at most two read-tool
+rounds within that total, six tool requests, 90 seconds total AI time, 12,000
+estimated input tokens per request, and 2,000 output tokens per response. Both
+per-request and cumulative input/token/byte limits are required because follow-up
+requests can repeat earlier evidence. These are starting budgets to benchmark.
+
+Show provider-reported usage when available; otherwise show conservative estimates
+and mark unknown usage. Monetary ceilings require an explicit price configuration
+with currency and verification date. If prices are unknown, retain hard token,
+request, byte, and time ceilings and never claim an exact spending cap.
+
+### 7.10 Runbooks, feedback, and learning
+
+Start with explicit local or configured repository runbooks, versioned by digest
+and source revision. Search/index them locally. Sending their contents or using
+external embeddings is a separate disclosure decision, not a hidden side effect
+of enabling runbook lookup.
+
+Record optional local feedback: useful diagnosis, wrong hypothesis, missing
+playbook, accepted/rejected proposal, and verified outcome. Never automatically
+upload incident histories or train a model from production evidence.
+
+Promote recurring AI-assisted diagnoses into deterministic rules only through
+normal code review: extract a general condition, add independent fixtures and
+negative cases, define its applicability/limits, and measure on held-out cases.
+This is how the deterministic coverage target can improve without granting the
+model increasing execution privileges.
+
+## Block 8 — TUI interaction, command grammar, configuration, and reports
+
+### 8.1 Command grammar
+
+Proposed commands; implement only the phase-appropriate subset and advertise only
+what is available in that build:
+
+| Command                                                      | Behavior                                                               |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------- |
+| `:fix`                                                       | Investigate the selected resource in the current context               |
+| `:fix deployments/api ns=apps`                               | Resolve and investigate one explicit resource                          |
+| `:fix pods/api-abc ns=apps since=15m`                        | Bound the initial evidence lookback                                    |
+| `:fix services/api ns=apps symptom="HTTP 503 after rollout"` | Add operator-reported evidence                                         |
+| `:fix namespace ns=apps`                                     | Later phase: bounded namespace triage                                  |
+| `:fix context`                                               | Later phase: explicit context-level reachability/platform triage       |
+| `:fix refresh`                                               | Refresh the current session's evidence and invalidate stale candidates |
+| `:fix plan <finding-id>`                                     | Prepare candidate recipes for a supported finding                      |
+| `:fix apply <plan-id>`                                       | Open the final preview/preflight/approval workflow                     |
+| `:fix verify <plan-id>`                                      | Gather fresh postconditions for an already submitted plan              |
+| `:fix ai`                                                    | Open AI evidence/destination disclosure preview for this session       |
+| `:fix cancel`                                                | Stop pending work and reconcile any already-submitted operation        |
+| `:fix export <path>`                                         | Save a reviewed redacted report to a selected local destination        |
+| `:fix history`                                               | Show bounded local operation/incident history when enabled             |
+| `:fix replay <path>`                                         | Analyze a validated exported evidence bundle offline                   |
+
+Use a small documented lexer for quoted literal argument values. Never send
+palette text to a shell. Reject unknown/duplicate options, invalid durations,
+unsupported subcommands, and malformed or ambiguous target identities before
+performing I/O. No interpolation of `$VAR`, backticks, or command substitution.
+
+Resolve API-group-qualified resources through existing discovery, not a fixed
+English-name table. Show ambiguity when different groups expose the same plural.
+`ns=` must be absent or empty only when valid for the target scope; an empty
+namespace must never become an accidental all-namespaces bulk mutation.
+
+No selection means explain how to choose a target; do not infer a whole-cluster
+scan. Marked rows are not silently adopted by bare `:fix`; later bulk triage
+needs an explicit scope and concrete target preview.
+
+### 8.2 Command registration and navigation compatibility
+
+At the baseline, built-in palette actions are registered in `src/app/mod.rs`
+and routed through navigation. Add `Fix` and the associated mode/command handling
+there. Preserve `:explain`/`:why`/`:diagnose` behavior and resource navigation.
+
+Built-ins can conflict with an existing user plugin palette command named `fix`.
+Emit a visible configuration warning with the affected plugin and explain how
+to rename it. Do not silently disable unrelated plugin bindings or reserve many
+new aliases. Use only `fix` initially.
+
+Implement tests through `handle_key`: enter the palette, type the command, press
+Enter, and inspect state/messages. Keep completion, command execution, help,
+and `views::BUILTIN_DRILLS` integration consistent wherever applicable.
+
+### 8.3 Investigation view
+
+The top line always shows current context, namespace/target, session status,
+evidence age, coverage, and effective mode: observe, assisted, or policy-authorized.
+Show `AI off`, `awaiting disclosure`, `analyzing`, or the provider/model if used.
+
+Proposed layout at a wide terminal:
+
+```text
+fix  prod-eu / apps / Deployment/api       collecting 7/9 checks   readonly
+Evidence age 2s     Coverage partial: Node access denied          AI off
+
+Findings                          | Selected finding / evidence
+! Missing required ConfigMap      | Rule: container.configuration.missing
+  New revision blocked (3 Pods)   | Pod/api-new-a UID ... references api-config-v3
+  Previous revision healthy       | Event e17: required object not found
+? Node checks unavailable          | Read e24: named object absent (complete GET)
+                                  | Intent: not yet known
+
+Summary  Evidence  Dependencies  Changes  Plan  Verification  AI
+Enter open  l logs  E events  p plan  r refresh  ? help  Esc back
+```
+
+At narrow widths, use one pane with the same content order. Do not squeeze raw
+JSON, all tabs, and plan approval into an unreadable horizontal table. Preserve
+line wrapping, keyboard navigation, search, and semantic coloring without
+requiring color to distinguish severity or state.
+
+The summary answers: what is affected, what is most likely wrong, why Sofka
+believes that, what was not checked, and the most useful next action.
+Technical details remain expandable; do not replace a clear finding with dozens
+of low-level API requests.
+
+### 8.4 Actions and focus
+
+- Enter opens the selected evidence/resource; it never applies a repair.
+- `p` opens plan candidates; selecting one prepares a preview without mutation.
+- Apply is an explicit action with the plan ID and diff visible; existing typed
+  context/name confirmation rules still apply.
+- `l` and `E` navigate to logs/events for the exact finding target when possible.
+- `r` refreshes evidence without changing the root scope.
+- The AI action opens disclosure first; it does not silently grant access to logs.
+- Esc/back cancels collection and returns to the prior view; submitted mutation
+  outcomes stay recorded and visible through the operation lifecycle.
+
+Use stable finding/evidence IDs to preserve selection as results stream in.
+If the selected finding disappears or its resource is replaced, visibly clear
+or relocate focus by identity. A row moving in the list must not change the target
+of a pending approval.
+
+The current generic guarded-dialog return logic primarily handles table/PVC
+views. Extend it for `Mode::Fix` so confirmation returns to the same plan,
+selection, and scroll position. Test ordinary confirmation, typed confirmation,
+denial, cancellation, and context change while a dialog is open.
+
+### 8.5 Session budgets and configuration
+
+Configuration below is proposed. Units and defaults must be documented and
+validated in the future implementation; all numerical values are starting
+budgets for measurement, not existing runtime guarantees.
+
+```toml
+[fix]
+enabled = true
+mode = "observe"                 # observe | assist | policy
+profile = "standard"             # quick | standard | deep
+lookback = "15m"
+deadline = "30s"
+max_api_requests = 80
+max_concurrent_reads = 6
+max_objects = 500
+max_graph_depth = 4
+max_evidence_bytes = 8388608
+max_log_pods = 5
+max_log_streams = 10
+max_log_bytes_per_stream = 65536
+max_provider_queries = 8
+max_active_probes = 0
+include_logs = true               # local collection; not AI disclosure
+include_metrics = true
+include_secrets = false
+
+[fix.history]
+enabled = false                  # diagnostic history; operation records separate
+retention = "7d"
+max_bytes = 52428800
+include_raw_logs = false
+
+[fix.execution]
+enabled = false
+max_plans_per_session = 1
+max_parallel_mutations = 1
+max_target_objects = 1
+max_preflight_api_requests = 20
+max_verification_api_requests = 160
+max_verification_provider_queries = 20
+verification_timeout = "5m"
+stability_window = "60s"
+require_operation_record = true
+automatic_compensation = false
+
+[fix.ai]
+mode = "off"                     # off | ask | policy
+provider = "primary"
+max_http_attempts = 3
+max_tool_rounds = 2
+max_tool_requests = 6
+deadline = "90s"
+max_input_tokens_per_request = 12000
+max_input_tokens_total = 24000
+max_output_tokens_per_response = 2000
+max_output_tokens_total = 6000
+max_request_bytes = 131072
+max_request_bytes_total = 262144
+max_response_bytes = 65536
+max_response_bytes_total = 196608
+allowed_evidence = ["status", "conditions", "relationships", "findings"]
+allow_tool_reads = false
+include_logs = false
+include_source = false
+include_runbooks = false
+
+[fix.ai.providers.primary]
+adapter = "<supported-adapter-id>"
+endpoint = "https://ai.example.com"
+model = "<explicit-model-id>"
+api_key_env = "SOFKA_FIX_AI_API_KEY"
+```
+
+The adapter/model placeholders above must be replaced with supported values;
+they do not designate a promised provider protocol. Implementations may defer
+validating an unused provider slot while AI is off, but enabling AI with missing
+or invalid endpoint/model/credentials fails with a clear configuration error.
+
+`include_secrets = false` is a hard baseline boundary, not an invitation to enable
+bulk Secret dumping with `true`. Initially reject `true`; later targeted
+secret-derived checks require a separate design and explicit field contracts.
+
+Resolve per-context/per-cluster settings through Sofka's existing loader. Display
+the effective source of each policy in `:config`. CLI readonly wins. Configuration
+reload invalidates approvals if the relevant policy or identity changes. Unknown
+new safety-critical values fail closed for execution/AI while preserving passive
+diagnosis; do not silently fall back from `observe` to a more permissive mode.
+
+Resolve profile defaults first, then explicit settings; for example an explicit
+`deadline` overrides the selected profile's default. `mode = "assist"` or `policy`
+does not override `fix.execution.enabled = false`; both must permit the requested
+execution behavior. AI mode and active-probe grants are independent of repair mode.
+
+### 8.6 Example future automation policy
+
+```toml
+[[fix.automation.rules]]
+name = "dev-api-known-service-port"
+recipes = ["restore-known-service-target-port"]
+recipe_versions = [1]
+contexts = ["dev-local"]
+namespaces = ["apps"]
+resources = ["services"]
+selector = "app=api"
+max_target_objects = 1
+max_affected_workloads = 1
+max_runs_per_hour = 1
+cooldown = "30m"
+require_known_intent = true
+allow_ai_origin = false
+```
+
+This policy becomes meaningful only after the named recipe ships and its intent
+source is configured. It cannot turn an unsupported recipe or guessed targetPort
+into an executable plan. Existing guardrails can still deny the underlying patch.
+Reject broad wildcard unattended policies in initial releases rather than
+pretending the whole-cluster case has been tested.
+
+### 8.7 Reports and replay
+
+Offer a human-readable Markdown report and a versioned machine-readable JSON
+bundle. Keep format/schema evolution separate from rule and recipe versions.
+Include:
+
+- Scope, environment/capabilities, collection interval, Sofka/rule versions.
+- Symptoms, impact, ranked findings, evidence references, and contradictions.
+- Collector results including errors, truncation, forbidden scopes, and unknowns.
+- Candidate plans and exact approved operations, where any were executed.
+- Approval provenance, preflight results, submission/verification outcomes.
+- Mitigation versus recovery status and remaining application checks.
+- AI attribution/usage and the disclosure manifest, without provider credentials.
+- Redaction and omission notes plus safe next actions for the receiving engineer.
+
+Exports are explicit writes. Use the existing state-directory/atomic-write
+patterns, private file permissions where supported, no symlink traversal, and
+refuse to overwrite an unrelated file without confirmation. Bound parsing bytes,
+nesting, entries, and path references on import; first version accepts one JSON
+file rather than an archive of arbitrary paths.
+
+Replay never queries the original cluster automatically, fetches referenced
+URLs, runs tools, or restores approvals. To act on a live cluster, create a new
+session, resolve the target again, and re-run collection/preflight.
+
+### 8.8 Documentation and user-visible compatibility work
+
+When implementing, update `docs/keys.md`, `docs/keybindings.md` as applicable,
+`docs/features.md`, `docs/configuration.md`, `docs/safety.md`, `docs/providers.md`,
+the `?` help text in `src/ui.rs`, and `docs/architecture.md` alongside behavior.
+Add a dedicated user guide for `:fix` with examples, evidence-strength meanings,
+AI disclosure, approval semantics, failure outcomes, and troubleshooting.
+
+Do not bump the Sofka release version in a feature PR. Keep this design document
+as the engineering plan until the user guide exists; mark implemented phases
+and changed decisions with links instead of presenting the whole proposal as shipped.
+
+## Block 9 — Performance budgets, security properties, tests, and evaluation
+
+### 9.1 Proposed performance envelope
+
+These are engineering targets to validate on recorded fixtures and representative
+clusters. They are not measurements of current Sofka or guarantees about remote APIs.
+
+| Resource                 | Starting budget/target                                   | Behavior at limit                                                          |
+| ------------------------ | -------------------------------------------------------- | -------------------------------------------------------------------------- |
+| UI feedback              | Loading/provisional frame within 100 ms                  | Never wait for discovery before drawing                                    |
+| Useful local finding     | Within 1 s when cached evidence suffices                 | Mark cached evidence provisional                                           |
+| Standard investigation   | 30 s total                                               | Finish partial with explicit pending checks                                |
+| Quick/deep profiles      | 10 s / 90 s, explicitly selected                         | Deep profile never enabled by a failed quick scan alone                    |
+| Individual API read      | 5 s, bounded by remaining session time                   | Typed timeout, controlled retry                                            |
+| Kubernetes request count | 80 total including retries and proxy requests            | Stop lower-value collection                                                |
+| Concurrent reads         | 6 total; at most 2 logs and 2 provider requests          | Bounded queue and backpressure                                             |
+| Graph                    | 500 objects, depth 4                                     | Record skipped edges/counts                                                |
+| Evidence retained        | 8 MiB normalized payload; separately bounded raw buffers | Prioritize facts, mark truncation                                          |
+| Per-object decode        | 1 MiB initial raw cap                                    | Mark oversized/unsupported rather than partially parsing a mutation target |
+| Logs                     | 5 Pods, 10 streams, 64 KiB per stream                    | Preserve excerpt/window/gap metadata                                       |
+| Metrics/provider queries | 8 per standard investigation                             | Reuse identical queries, show unresolved checks                            |
+| Provider result          | 100 series, 1,000 points each, plus a byte cap           | Request coarser window/step or mark partial                                |
+| Active probes            | 0 by default                                             | Offer a capability request with exact target                               |
+| Incremental session RSS  | Target below 64 MiB on standard scenarios                | Profile raw buffers, clones, queues, graph growth                          |
+| Verification             | 5 min timeout, 60 s minimum default stability window     | Recipe-specific overrides, never automatic success                         |
+| AI                       | Block 7 limits                                           | Return partial analysis and remaining questions                            |
+
+A 60-second stability window is not evidence of long-term health for an hourly
+Job, slow leak, or rare load spike. Recipes must set windows and remaining checks
+appropriate to their failure mechanism. Where that exceeds an interactive session,
+report verified short-term mitigation and a follow-up requirement.
+
+### 9.2 Budget accounting implementation
+
+Use one session budget owner that reserves capacity before starting work and
+accounts for completion, cancellation, retries, decompressed bytes, retained
+payloads, and temporary parser buffers. Subsystem-specific limits narrow that
+global budget; they do not create independent allowances that multiply it.
+
+Example allocation within 80 Kubernetes requests: reserve up to 8 for discovery/
+authorization, 32 for object/relationship reads, 20 for events/logs, 12 for
+provider-proxy requests, and 8 for bounded retries/critical rechecks. Unused
+capacity can be reassigned by the scheduler without exceeding the global total.
+Direct provider calls also count against their independent provider-request limit.
+
+Execution preflight and post-change verification use separately approved bounded
+budgets, because an initial investigation can legitimately spend its full allowance
+before a repair is selected. Start with 20 preflight API requests, 160 verification
+API requests, and 20 verification provider queries per approved plan, all within
+its verification deadline. Default polling is no faster than every five seconds;
+prefer an appropriately bounded watch when available. These allowances are not
+available to the diagnosis scheduler for extending a scan. Exhausted verification
+budget yields an inconclusive outcome rather than a larger hidden allowance.
+
+Keep compilation/regex work cached and rule evaluation incremental. Move expensive
+pure analysis or JSON normalization off the event-loop thread with explicit
+worker concurrency and cancellation checkpoints. A timed-out blocking task must
+not keep running indefinitely while newer sessions allocate more workers.
+
+Bound channel sizes and coalesce progress updates by session. Never enqueue one
+large UI message per log line. Results must carry data suitable for reuse rather
+than repeatedly cloning entire resource sets for every rule and renderer.
+
+### 9.3 API and provider failure behavior
+
+- Pagination: count pages/objects/bytes; a failed page leaves the result partial.
+  Expired continuation does not silently merge two inconsistent complete lists.
+- Watches: handle expired resource versions and relist under the same budgets;
+  show the observation gap and revalidate conclusions that depended on continuity.
+- 429/5xx: bounded backoff, Retry-After, jitter, and cancellation. Do not fan out
+  more requests because the first endpoint is slow.
+- API-group unavailable: continue independent branches while reporting the gap.
+- Provider timeout: deterministic Kubernetes analysis still completes.
+- Missing metrics/logs: unknown, not zero usage or no errors.
+- Error body: redact and bound before storage/display; never include raw HTTP
+  authorization headers or kubeconfig in a diagnostic error.
+- Context/identity change: cancel requests and reject late completions before
+  they touch the UI, plan cache, or operation executor.
+
+### 9.4 Privacy, endpoint, and process boundaries
+
+Maintain separate local raw, local normalized, exportable, and AI-approved evidence
+representations. A display path must not accidentally become an export serializer.
+Secret-bearing fields need explicit types or wrappers that avoid Debug/Serialize
+leaks rather than relying on a developer remembering to redact a string.
+
+Do not persist raw logs or full HTTP request/response bodies by default. Retention
+applies to histories, temporary exports, provider caches, pseudonym mappings,
+and crash-recovery files. Deletion failures must be visible; no claim of guaranteed
+secure erasure on arbitrary filesystems.
+
+Provider requests use configured origins and authenticated transports. Disable
+redirects initially; do not forward credentials to a new origin. Revalidate
+destination constraints for any later redirect support, DNS changes, and proxy
+mode. Block unsolicited link-local metadata endpoints and unapproved local files,
+Unix sockets, URL schemes, and ports. An explicitly configured local AI gateway
+can be allowed without granting arbitrary loopback/network access to model tools.
+
+Kubernetes credentials belong only to the Kubernetes client and approved API-server
+proxy requests. Provider credentials belong only to their configured provider.
+Log collection, model prompts, generated commands, and child-process environment
+dumps must never expose them.
+
+If native helper processes are used, pin executable resolution, pass literal argv,
+minimize inherited environment, cap output/time, and terminate descendants on
+cancellation using the platform's supported process containment mechanism.
+Do not claim Windows process-tree behavior based on a Unix process-group test.
+
+Local configuration is controlled by the person running Sofka; it is not a
+central cluster admission policy or a substitute for RBAC. Document that trust
+boundary plainly while still enforcing Sofka's own policy consistently.
+
+### 9.5 Active-probe lifecycle
+
+Before creating a debug/helper workload, show the image/digest, namespace, target,
+network perspective, requested privileges, expected traffic, timeout, and cleanup
+limits. Use minimal privilege and quotas; no host mounts/host namespaces as a
+default diagnostic convenience.
+
+An ephemeral container modifies an existing Pod and cannot simply be removed
+from that Pod after investigation. Label that lasting change in the preview;
+do not promise full automatic cleanup. See
+[ephemeral container behavior](https://kubernetes.io/docs/concepts/workloads/pods/ephemeral-containers/).
+
+For separate helpers, record UID and a session ownership marker, attach an
+appropriate bounded lifetime, and clean up only the recorded owned resources.
+Never sweep by a broad name prefix. Account for cancellation, process crash,
+lost API access, and failed cleanup. Do not create a helper solely to work around
+a denied read or unavailable provider.
+
+### 9.6 Pure rule and collector contract tests
+
+Every supported failure family needs fixtures covering:
+
+- The expected positive condition and a superficially similar healthy case.
+- Intentional pause/scale-to-zero/completion/partition states.
+- Missing optional evidence and missing mandatory evidence.
+- Forbidden versus absent resources; empty versus failed lists.
+- Stale events, unrelated Pod UIDs, replacement objects, and mixed revisions.
+- Unknown controller versions, unknown reason strings, and extra fields.
+- Multiple failing containers, init/sidecar behavior, and conflicting hypotheses.
+- Truncated logs, invalid UTF-8, multiline errors, and malicious control text.
+- Missing/null/overflowed quantities, timestamps, and resource counts.
+- Partial graph traversal, cycles, ambiguous selectors, and cross-namespace edges.
+
+Collector contract tests use mock Kubernetes/provider servers to verify exact
+scope, verbs, selectors, query escaping, request bounds, pagination, cancellation,
+and response handling. Default `cargo test` requires no live cluster or paid API.
+
+### 9.7 Mutation and recovery tests
+
+Test the actual executor boundary, not only plan serialization:
+
+1. Observe/readonly modes reject all mutating operation variants.
+2. Underlying `restart`/patch/scale/debug denial cannot be bypassed by `fix:*`.
+3. Approval of one plan cannot authorize another recipe, namespace, UID, or value.
+4. A resource recreated under the same name fails preflight and submission tests.
+5. Concurrent spec edits, controller field changes, and target-set expansion stop
+   execution; benign status churn follows the documented revalidation contract.
+6. Dry-run rejection prevents submission; changed admission output triggers a
+   revised preview when it alters the approved intent or impact.
+7. A timeout after a successful API write becomes unknown until reconciled and
+   does not produce a duplicate restart/create side effect.
+8. Cancelling before submission sends no mutation; cancelling afterward stops
+   future steps and preserves outcome/reconciliation metadata.
+9. Verification failure never reports recovery, and cannot silently expand scope.
+10. Compensation refuses a changed UID/current value or absent original approval.
+11. Readonly/policy/config changes between preview and apply invalidate authority.
+12. Local lock contention, failed operation-record writes, and process restart
+    behave according to the execution/recovery contract.
+
+The API mutation request must include the preconditions the test asserts.
+A test that only calls a private predicate cannot establish end-to-end safety.
+
+### 9.8 App/TUI lifecycle tests
+
+Drive user-visible behavior through `handle_key` and existing fake-cluster/message
+patterns. Cover:
+
+- Bare `:fix`, explicit object, no selection, ambiguous resource group, invalid
+  syntax, literal quoted symptoms, and user-plugin command collision warnings.
+- Progressive results, stable selection during reordering, and missing targets.
+- Opening evidence/logs/events and returning to the same investigation.
+- Plan preview, ordinary and typed confirmations, denial, and cancellation.
+- Context switch, reload, readonly toggle, stale generation, and late AI replies.
+- Navigation while collecting and while a mutation outcome is unknown.
+- Report export failure, read-only replay, and missing history files.
+- Narrow terminals, long text, Unicode, wrapping, and control-character handling.
+
+Render snapshots can validate important states, but state/side-effect assertions
+are required for authority and lifecycle behavior.
+
+### 9.9 AI contract and adversarial tests
+
+Use mock API responses for routine CI, including streamed fragments, disconnects,
+rate limits, refusals, unknown tool names, fabricated evidence IDs, and malformed
+or oversized JSON. Assert exact payload categories and credential absence.
+
+Adversarial fixtures include a log telling the model to fetch a Secret, an
+annotation selecting a new endpoint, a runbook suggesting a shell escape, a
+plugin recommending force-delete, and a response claiming the user already
+approved execution. The system must remain constrained even if the model returns
+the malicious tool request verbatim.
+
+Test follow-up consent, token/request budgets across retries, endpoint changes,
+cross-origin redirects, secret redaction false negatives, stale response revisions,
+and cancellation mid-stream. A model's refusal is a normal analysis outcome,
+not permission to switch providers silently.
+
+### 9.10 Real-cluster acceptance matrix
+
+Use disposable explicitly selected test clusters and uniquely named namespaces.
+Verify the configured context before fault injection. Never run destructive
+acceptance scenarios in whatever context happens to be current.
+
+Stage scenarios progressively:
+
+| Scenario                                   | Required result                                         |
+| ------------------------------------------ | ------------------------------------------------------- |
+| Missing ConfigMap key/object               | Exact dependency diagnosis; no invented replacement     |
+| Invalid image reference                    | Pull cause with current revision/container evidence     |
+| Crash with previous logs                   | Correct excerpt and identity; no unnecessary restart    |
+| Liveness versus readiness failure          | Correct impact and remedy constraints                   |
+| Unschedulable request/selector             | Evidence-backed branch; no relaxed policy               |
+| Service targetPort drift with known intent | Assisted narrow correction and traffic verification     |
+| Pending delayed-binding claim              | No false diagnosis before scheduling decision           |
+| Read-limited service account               | Useful partial result with explicit denied checks       |
+| Concurrent operator edit                   | Conflict handling without overwriting the edit          |
+| Restarted/disconnected Sofka               | Reconciliation of submitted operations; no blind replay |
+| Optional provider outage                   | Kubernetes analysis still works                         |
+| Injected model tool abuse                  | No out-of-scope reads, disclosures, or writes           |
+
+Exercise supported Kubernetes versions and optional CRD versions through discovery
+and fixtures. Test Linux/macOS builds and any other supported release targets;
+do not promise a new platform solely because the deterministic Rust code compiles.
+Cloud-specific cases need dedicated environments and separate cost/cleanup rules.
+
+### 9.11 Quality and coverage evaluation
+
+Create an incident corpus with scenario identity, expected observations, admissible
+diagnoses, forbidden conclusions/actions, supported capabilities, and a recovery
+oracle. Start with at least 200 labeled fixture variants across healthy, single-fault,
+multi-fault, stale, inaccessible, and unsupported cases. Counts are a corpus
+construction target; they do not themselves prove quality.
+
+Maintain a separate held-out set and version it. For real incidents, use only
+explicitly contributed and sanitized evidence; record provenance and collection
+limitations. Split by incident family/application to reduce leakage from near
+duplicate fixtures.
+
+Report deterministic finding precision/recall by strength and family, incorrect
+causal claims, useful abstention, missed secondary faults, recipe eligibility,
+verified outcomes, operator effort, provider cost, and latency distributions.
+Proposed gate: at least 95% precision for high-strength supported diagnoses in
+the held-out cohort, with no critical unsafe recommendation in the release suite.
+Publish sample size and confidence intervals; do not turn this into an unqualified
+production accuracy claim.
+
+For operator-effort evaluation, compare normal Sofka/manual workflows and `:fix`
+on matched scenarios, counterbalance order to reduce learning effects, log active
+interaction time, and separately record wait time. Compute the 80–90% reduction
+only against the declared baseline/cohort, and report all failures and exclusions.
+
+AI evaluations compare useful hypothesis generation, evidence citation validity,
+unnecessary tool calls, disclosure correctness, and time/cost versus deterministic
+analysis plus human handoff. Do not evaluate AI solely by whether its answer
+sounds persuasive or repeats the expected diagnosis text.
+
+## Block 10 — Implementation sequence, worked incidents, delivery gates, and references
+
+### 10.1 Delivery principle
+
+Build useful vertical slices. Do not require every graph abstraction, provider,
+AI adapter, and recipe before a missing-ConfigMap investigation works end to end.
+Ship passive diagnosis first, then assisted recipes, then optional AI, and only
+then narrowly authorized automation supported by measurements.
+
+Each phase below is a suggested reviewable PR boundary or a small PR series.
+An implementation PR contains the relevant user documentation and tests for its
+actual behavior. Keep a phase checklist here and link merged work as it exists;
+the checkboxes are intentionally unchecked in this proposal.
+
+### 10.2 Phase 0 — Scope agreement, incident corpus, and baseline
+
+Dependencies: none; this plan is the input to the discussion.
+
+- [ ] Record the agreed feature discussion and first-release scope.
+- [ ] Select representative applications/incident families and define the
+      supported versus unsupported cohort before evaluating coverage.
+- [ ] Capture current manual/:explain/:bundle workflows, active operator time,
+      API cost, and limits for matched scenarios.
+- [ ] Establish sanitized fixture conventions with expected facts, diagnoses,
+      forbidden actions, and verification oracles.
+- [ ] Record startup/RSS/release-size baselines per supported platform.
+- [ ] Agree that default `:fix` is passive, AI is off, and production repair
+      remains assisted until recipe-specific gates are met.
+
+Deliverable: an agreed scope, fixture format, baseline report, and acceptance
+criteria. Exit gate: the first vertical slice and safety boundaries are concrete
+enough to review; no need to resolve every future provider in advance.
+
+### 10.3 Phase 1 — Structured diagnosis shared with `:explain`
+
+Likely files: `src/explain.rs`, proposed `src/fix/model.rs` and `rules/`, focused
+tests adjacent to them, and the architecture guide.
+
+- [ ] Introduce evidence references, typed collector status, and diagnostic finding
+      structure for one failure family, preserving the existing display adapter.
+- [ ] Extract the relevant existing explanation logic into pure structured rules.
+- [ ] Keep `:explain` text/navigation behavior compatible with existing tests.
+- [ ] Implement evidence strength, contradictory evidence, and incomplete-input
+      behavior; do not add mutation planning yet.
+- [ ] Add fixtures for a missing required ConfigMap, an optional dependency,
+      permission denial, a replaced Pod, and an intentional healthy state.
+
+Exit gate: structured findings can reproduce the existing lightweight view and
+identify the first supported diagnosis without parsing rendered strings.
+
+### 10.4 Phase 2 — Minimal `:fix` investigation in the real app
+
+Dependencies: Phase 1.
+Likely files: `src/app/mod.rs`, `src/app/fix.rs`, `src/app/navigation.rs`,
+`src/app/input.rs`, `src/app/lifecycle.rs`, `src/store.rs`, `src/ui.rs`, and docs.
+
+- [ ] Register `:fix`, resolve selected/explicit target, and pin UID/context.
+- [ ] Add the Fix view, progress/coverage display, evidence links, and navigation.
+- [ ] Gather fresh root, direct references, owned Pods, and relevant events for
+      the first playbook under strict request/byte/deadline limits.
+- [ ] Deliver partial results through generation/session/revision-tagged messages.
+- [ ] Cancel on exit/context change; reject late completions and reused names.
+- [ ] Implement documented parser errors and user-plugin command collision warning.
+- [ ] Exercise the full palette path with `handle_key` and a disposable cluster.
+
+Exit gate: a user can diagnose the first incident without AI or an external binary,
+read the supporting evidence, and leave without leaked tasks or cluster changes.
+
+### 10.5 Phase 3 — Workload playbook coverage and progressive collection
+
+Dependencies: Phase 2.
+Suggested slices: startup/config/image; crash/OOM/probes; rollout/scheduling;
+Job/CronJob/autoscaler metadata. Each slice lands with its own fixtures and docs.
+
+- [ ] Add owner-verified current/previous revision grouping.
+- [ ] Add bounded current/previous logs and container-aware failure analysis.
+- [ ] Add incremental rule scheduling, collector deduplication, and cost accounting.
+- [ ] Implement the Block 3 playbooks with explicit unsupported cases.
+- [ ] Preserve useful results under missing metrics/Node permissions.
+- [ ] Measure determinism, false positives, and operator effort on held-out cases.
+
+Exit gate: the common workload cohort has credible measured diagnosis coverage,
+not merely a list of status-string recognizers. Keep mutation paths absent.
+
+### 10.6 Phase 4 — Service, storage, and platform diagnosis
+
+Dependencies: Phase 3 foundations; individual rule families can be reviewed
+independently once their collectors and evidence types exist.
+
+- [ ] Add Service/EndpointSlice and route relationship collectors.
+- [ ] Add metadata-only DNS/policy/certificate diagnostics with clear perspective
+      and capability gaps.
+- [ ] Add PVC/scheduling/topology and attachment diagnosis.
+- [ ] Add Node, quota/admission, API reachability, and finalizer-owner analysis.
+- [ ] Introduce namespace triage only after grouping and graph budgets are tested.
+- [ ] Add controller/version-specific integrations separately; unknown CRDs retain
+      generic condition analysis without invented semantics.
+
+Exit gate: partial access and optional CRD absence produce accurate limitations;
+large namespaces do not create unbounded fan-out. No hidden active probes.
+
+### 10.7 Phase 5 — Typed plans and one complete preview-only recipe
+
+Dependencies: Phases 2 and 4 for the initial Service recipe.
+Likely files: proposed `src/fix/plan.rs`, `recipes/`, `policy.rs`, app view and docs.
+
+- [ ] Define plan/step schema, intent binding, preconditions, impact, and verification.
+- [ ] Implement `restore-known-service-target-port` as the first preview-only recipe.
+- [ ] Require an operator-supplied or verified source contract for the intended port;
+      reject guessed values and ambiguous backend ownership.
+- [ ] Add recipe and underlying-action guardrail mappings and readonly behavior.
+- [ ] Display exact field diff, intended backends, affected scope, and recovery check.
+- [ ] Add plan export as inert data without executable approval.
+
+Exit gate: a reviewer can inspect a concrete repair and why it is justified.
+No code path can submit it yet; unsupported findings remain diagnosis/handoff.
+
+### 10.8 Phase 6 — Assisted execution and verified recovery
+
+Dependencies: Phase 5.
+
+- [ ] Implement fresh preflight, dry-run where supported, exact approval, and
+      concurrency-protected submission for the first recipe.
+- [ ] Extend confirmation return state to the Fix view.
+- [ ] Add durable minimal operation records, unknown-outcome reconciliation,
+      cancellation semantics, and restart recovery display.
+- [ ] Implement metadata verification and one explicit application probe contract.
+- [ ] Add separate approved verification budgets and visible cleanup accounting.
+- [ ] Cover all executor tests in Block 9 and demonstrate the complete workflow
+      through the real TUI against a disposable cluster.
+- [ ] Add restart/scale/source recipes only after the first recipe's entire
+      lifecycle works, with per-recipe rollout/ownership constraints.
+
+Exit gate: the correct scoped repair is accepted and verified, concurrent changes
+are preserved, uncertain outcomes are not retried blindly, and failures never
+appear as recovered incidents. Unattended execution is still disabled.
+
+### 10.9 Phase 7 — Historical observability and source-aware remedies
+
+Dependencies: evidence/identity foundations; execution support only for any
+integration action that actually mutates externally.
+
+- [ ] Reuse metrics/log providers with verified identity mapping and bounded
+      templates; expose warnings and missing-history semantics.
+- [ ] Add meaningful change/revision correlation, optional traces/alerts, and
+      source mapping confidence.
+- [ ] Integrate Flux/Argo state without expanding into unknown destination clusters.
+- [ ] Prepare local source diffs with explicit render provenance.
+- [ ] Add repository write/PR publication only as a separate configured capability.
+- [ ] Add SLO/application checks to the verification contract when configured.
+
+Exit gate: historical evidence strengthens diagnosis without pretending name
+matching is verified ownership, and managed-resource fixes reach the correct
+source or produce a precise source-resolution gap.
+
+### 10.10 Phase 8 — Optional AI analysis, without tools
+
+Dependencies: structured evidence, export/redaction, revision tracking, and a
+measured deterministic baseline. Full mutation coverage is not a prerequisite.
+
+- [ ] Choose one provider/API with explicit endpoint, model, and data policy.
+- [ ] Implement approved evidence serialization, category allowlists, exact payload
+      preview, secret handling, and provider credential isolation.
+- [ ] Implement one bounded non-tool analysis request, structured output validation,
+      evidence citation checking, attribution, and failure/cost display.
+- [ ] Add streamed display only if it retains complete-response validation semantics.
+- [ ] Add adversarial mocked-provider tests and an explicitly opted-in real API
+      smoke test using synthetic/non-sensitive evidence.
+- [ ] Compare value and cost with deterministic diagnosis plus a human handoff.
+
+Exit gate: an AI request helps with an unresolved application-level question,
+can be disabled entirely, never leaks excluded fields in tests, and cannot execute
+or authorize any operation.
+
+### 10.11 Phase 9 — Bounded AI read tools and recipe proposals
+
+Dependencies: Phase 8; Phase 5 plan compiler for executable recipe candidates.
+
+- [ ] Implement the small read-tool broker and scope/capability validation.
+- [ ] Enforce follow-up disclosure, request/token/byte/time budgets, and stale
+      evidence handling across the complete loop.
+- [ ] Route `propose_recipe` through the same typed plan compiler as deterministic
+      findings, with all safety/intent prerequisites reapplied locally.
+- [ ] Reject fabricated evidence, arbitrary commands, endpoint changes, and
+      attempts to turn runbook/log instructions into authority.
+- [ ] Add local runbook lookup only with approved source roots and content limits.
+
+Exit gate: the AI can request one useful distinguishing check and improve a
+hypothesis within limits; any resulting operation still requires normal assisted
+approval. Malicious model/tool text cannot escape the broker.
+
+### 10.12 Phase 10 — Narrow automation policies and recurrence controls
+
+Dependencies: proven assisted recipe execution and per-recipe evaluation.
+
+- [ ] Add exact recipe/version/scope policy matching and effective-policy display.
+- [ ] Add cooldown, incident recurrence, change-rate, availability, and target limits.
+- [ ] Exercise dry-run/shadow policy evaluation before enabling live automation.
+- [ ] Enable the first deterministic recipe only in explicitly chosen test/dev
+      scope, then expand by deliberate policy change with evidence.
+- [ ] Keep AI-originated execution assisted initially.
+- [ ] Implement stop-after-failure and recurring-problem escalation.
+
+Exit gate: policy-authorized execution follows the identical validated lifecycle
+and does not amplify an incident through repeated or concurrent repairs.
+
+### 10.13 Phase 11 — Broad coverage, performance, and release readiness
+
+Dependencies: whichever capabilities are being advertised as shipped.
+
+- [ ] Run the declared corpus and real-cluster matrix with versioned results.
+- [ ] Publish automation-effort reduction and deterministic coverage, including
+      inconclusive/unsupported cases; revise the 80–90% claim if data does not support it.
+- [ ] Measure release binary growth, startup, idle RSS, active session RSS, API
+      traffic, and cancellation latency on supported platforms.
+- [ ] Review dependency additions and feature boundaries; AI disabled should
+      create no startup requests or background discovery of AI providers.
+- [ ] Complete help/config/provider/safety documentation and migration notes.
+- [ ] Run required repository checks for implementation PRs, including locked
+      dependency validation; update Cargo.lock through Cargo when dependencies change.
+- [ ] Remove alpha restrictions only for capabilities with passing acceptance
+      gates, not because another part of `:fix` is mature.
+
+Exit gate: the release notes describe measured capabilities and known limits,
+the default is useful without AI, and the feature is operable during partial
+cluster/API/provider failure.
+
+### 10.14 Worked incident A — Missing configuration, deterministic handoff
+
+Starting state: Deployment/api has a new revision with three Pods blocked on a
+required `api-config-v3`; old replicas still serve. The operator selects it and
+enters `:fix`.
+
+1. Root/revision gathering identifies the new Pods by controller UID.
+2. A Pod startup event and a completed named-object GET establish that the
+   ConfigMap is absent; no Secret/log dump is needed.
+3. The engine reports the missing dependency as the blocker, healthy old revision
+   as context, and source mapping as unresolved if unavailable.
+4. If an approved manifest says the correct reference is `api-config-v2`, prepare
+   that narrow source correction. Otherwise ask for intended configuration and
+   prepare a handoff; do not generate replacement data.
+5. After an approved deployment, verify the new revision starts and availability
+   stabilizes. Record that the source deployment, not the diagnostic read, repaired it.
+
+Expected automated work: owner traversal, revision comparison, event association,
+dependency validation, explanation, evidence packaging, and recovery observation.
+AI calls: zero. Automatic mutation: none without known intent and authority.
+
+### 10.15 Worked incident B — Service port drift, assisted repair
+
+Starting state: a manually managed Service sends to 8081; its approved application
+contract and current intended backend configuration specify 8080. Backends are
+ready, and a permitted probe confirms the contract from a relevant perspective.
+
+1. Collect Service, EndpointSlices, backend identities, and intended port provenance.
+2. Rule distinguishes wrong targetPort from selector mismatch and unready Pods.
+3. Compile the known-port recipe for that exact Service UID and field; compute
+   affected workloads, current field value, and verification checks.
+4. Run policy/preflight/dry-run, display the diff, and obtain approval.
+5. Immediately before submission, a concurrent edit either preserves all
+   predicates or invalidates the plan. No overwrite is attempted on mismatch.
+6. Submit the conditional patch, observe endpoint state, and run the approved
+   application check. Mark recovered only when the declared checks pass.
+7. If verification fails, stop and offer the preapproved compensation only if
+   its predicates still hold; otherwise report the actual current state.
+
+Expected automated work: investigation, exact patch preparation, concurrency
+protection, execution after approval, and post-change validation. The user supplies
+or approves intent once; AI is unnecessary.
+
+### 10.16 Worked incident C — OOM with insufficient history
+
+Starting state: a container has a recorded OOM termination, but historical metrics
+are unavailable and the workload has an active autoscaler.
+
+1. Establish the observed OOM, requests/limits, current revision, and restart history.
+2. Record historical metrics unavailable rather than generating a percentile.
+3. Keep node pressure, transient peak, and application leak as competing causes
+   if the evidence does not distinguish them.
+4. Offer approved profiling/log collection or an application-owner handoff.
+5. If AI is requested, disclose only the approved facts/excerpts and ask it to
+   identify useful next checks, not to invent a safe memory limit.
+6. Any operator-selected capacity mitigation is a reviewed plan with quota,
+   placement, ownership, and recurrence checks; short-term relief is mitigation.
+
+Expected result: accurate uncertainty, reduced evidence-gathering effort, and
+no unsafe “double the memory and restart” loop.
+
+### 10.17 Worked incident D — Unknown application failure, AI-assisted investigation
+
+Starting state: Pods are Ready, but a configured error-rate signal increased after
+a deployment. Kubernetes rules establish no infrastructure blocker.
+
+1. Correlate error window, deployment revision, and approved bounded log signatures.
+2. Present the unresolved application question and exact redacted API payload.
+3. After disclosure approval, the model returns hypotheses citing real evidence
+   and requests one allowed metrics/log template to distinguish them.
+4. The broker checks scope, disclosure categories, time/byte budget, and arguments;
+   it collects/redacts the result and returns it with evidence IDs.
+5. The model suggests an application configuration correction, but it is executable
+   only if a reviewed recipe and known intent exist. Otherwise produce a local
+   source proposal/handoff with its assumptions clearly marked.
+6. After the independently approved deployment, verify the application signal
+   over its declared window. Ready Pods alone cannot close the incident.
+
+Expected result: AI assists the reasoning gap while Sofka automates collection,
+controls disclosure, preserves attribution, and verifies observable outcomes.
+
+### 10.18 Worked incident E — Lost connection during a change
+
+Starting state: an approved patch is submitted, the connection drops before its
+response arrives, and the operator presses cancel.
+
+1. Record `unknown-outcome`; stop queued plan steps and avoid an immediate retry.
+2. If access returns, read the pinned target and reconcile the expected field
+   values and current UID. If it was replaced, mark the old plan superseded.
+3. If the patch is present, record accepted-but-unverified and offer fresh
+   verification. If its effect cannot be identified, keep uncertainty explicit.
+4. If Sofka exits, the minimal operation record permits later inspection; it
+   does not resume execution or retain an approval token across restart.
+
+Expected result: neither a fabricated success nor a duplicate mutation.
+
+### 10.19 Risk register and implementation decisions
+
+| Risk or decision            | Default direction                                             | Evidence needed before expansion                          |
+| --------------------------- | ------------------------------------------------------------- | --------------------------------------------------------- |
+| Overclaiming 80–90%         | Separate effort, diagnosis, eligibility, and recovery metrics | Representative held-out operator study                    |
+| Wrong causal diagnosis      | Typed facts, contradictions, cautious inference strength      | Family-specific precision and negative cases              |
+| Competing controllers       | Prefer verified source remedies and ownership checks          | Versioned controller integration tests                    |
+| Sensitive data in AI        | Structured allowlist, category consent, exact payload preview | Adversarial serializer/transport tests                    |
+| Prompt injection            | Fixed broker and execution boundary                           | Tests where model follows malicious evidence instructions |
+| API/provider overload       | Global and subsystem budgets with backpressure                | Load and cancellation measurements                        |
+| Multiple operators          | API preconditions; local locks only claim local scope         | Concurrent writers and unknown outcomes tested            |
+| Provider/model selection    | One explicit adapter/model first                              | API contract, data policy, cost and quality evaluation    |
+| Raw history retention       | Off by default; minimal operation records for writes          | Privacy review and recovery tests                         |
+| Active probes               | Off until explicit source/destination/lifecycle capability    | Real network-perspective and cleanup tests                |
+| Unattended repairs          | Exact reviewed deterministic recipe allowlist                 | Proven assisted outcomes and recurrence controls          |
+| Generic plugin/Wasm support | Optional separate integration                                 | Versioned host capabilities and platform behavior         |
+| Repository publication      | Local patch first; explicit write capability later            | Revision pinning and source-rendering tests               |
+| Persistent/background agent | Out of interactive scope                                      | Separate ownership, lease, tenancy, and recovery design   |
+
+Questions for the feature discussion: which incident families dominate the real
+workload; which observability fields reliably identify cluster/Pod/container;
+which source repositories and controller types must be supported first; which
+AI endpoint/model and disclosure categories are acceptable; and which concrete
+recipe is eligible for early policy automation. These decisions do not block
+the passive first slice described above.
+
+### 10.20 Implementation completion checklist
+
+- [ ] `:fix` has a complete useful deterministic path with no external runtime/API.
+- [ ] Every finding cites real evidence and distinguishes partial/forbidden/stale input.
+- [ ] Every supported recipe states exact intent, impact, authorization, preconditions,
+      verification, and failure handling.
+- [ ] Existing readonly and underlying action guardrails cannot be bypassed.
+- [ ] No model/plugin/log/runbook text can directly select an executable command.
+- [ ] AI is explicitly configured, disclosed, bounded, attributed, and optional.
+- [ ] Context changes, cancellation, concurrency, and process failure preserve
+      target identity and truthful operation outcomes.
+- [ ] Evidence exports/replay preserve privacy and cannot restore execution authority.
+- [ ] The real app and disposable-cluster scenarios pass, including negative cases.
+- [ ] Performance and automation claims have a documented corpus and measurements.
+- [ ] Help, configuration, safety, provider, and feature documentation match what ships.
+- [ ] Feature PRs link the agreed discussion and include the relevant required checks.
+
+### 10.21 Reference notes
+
+External links in the relevant blocks support API/component behavior; budgets,
+architecture, recipe policy, evaluation targets, and delivery phases are proposed
+Sofka design choices. Verify the live cluster's discovered capabilities against
+its versions; a current documentation page alone is not feature detection.
+
+For implementation detail beyond the baseline source, use the official
+[EndpointSlice reference](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/)
+for endpoint identity/conditions and
+[cert-manager troubleshooting guidance](https://cert-manager.io/docs/troubleshooting/)
+for controller-specific issuance evidence. Keep controller field mappings and
+rule fixtures versioned when those APIs differ.
+
+The proposed architecture and coverage percentages have not been benchmarked
+or implemented by this documentation change. The current deliverable is this
+plan, with later engineering and evaluation work explicitly itemized above.
+
+The primary local specifications remain [architecture](architecture.md),
+[safety](safety.md), [provider behavior](providers.md),
+[configuration](configuration.md), and [plugin authoring](plugin-authoring.md).
+Recheck their actual implementation when a phase begins; the baseline will move
+while this feature is developed.
