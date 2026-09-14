@@ -34,6 +34,7 @@ is not supported, and an operation that is not in Appendix B cannot be executed.
 - Appendix A. Rule registry: supported diagnoses, evidence, and phase.
 - Appendix B. Recipe registry: reviewed operations, authority, and verification.
 - Appendix C. Outcome matrix: which rules may emit which session outcomes.
+- Appendix D. Rule and recipe lifecycle: how a row is added, promoted, retired.
 
 ## Block 1 — Product contract, automation target, and boundaries
 
@@ -1512,6 +1513,16 @@ controller, or a Flux HelmRelease reconcile can change an object without a new
 Helm revision, and a failed upgrade can leave a release whose recorded revision
 never fully applied. Report the release's own status alongside the diff.
 
+Helm values are secret-bearing by default and are treated as such everywhere
+this evidence is used. Release storage is itself a Secret, and supplied values
+routinely carry passwords, tokens, connection strings, and private certificates.
+A values diff therefore reports which keys changed, at what path, with values
+withheld unless the key is allowlisted under `9.13`; a rendered-manifest diff is
+restricted to the allowlisted fields of the failing object rather than the whole
+document; nothing from either is persisted to history or sent to an AI provider
+without its own category approval and preview. The count of withheld values is
+shown, so a redacted diff is never mistaken for an empty one.
+
 Where a HelmRelease resource manages the release, ownership belongs to the Flux
 controller (`5.2`) and the remedy is the HelmRelease source, not a direct Helm
 operation. Rollback exists in Sofka today as an operator action that shells out
@@ -1562,7 +1573,7 @@ approval; calling a helper method directly must not bypass that boundary.
 | Field            | Required content                                                            |
 | ---------------- | --------------------------------------------------------------------------- |
 | Identity         | Plan ID, schema version, session ID, recipe ID/version                      |
-| Justification    | Finding IDs, evidence snapshot digest, known intent and its source          |
+| Justification    | Finding IDs, evidence snapshot digest, intent record IDs (`6.13`)           |
 | Scope            | Cluster identity, concrete namespace/resource/UID targets                   |
 | Proposed change  | Typed operations and exact user-visible before/after diff                   |
 | Preconditions    | Identity, relevant field values, controller ownership, freshness, health    |
@@ -1616,7 +1627,8 @@ that patch covers every subresource, or that dry-run avoids normal authorization
 
 ### 6.5 Approval and live preflight sequence
 
-1. Compile the typed recipe against a specific evidence revision and known intent.
+1. Compile the typed recipe against a specific evidence revision and an intent
+   record whose kind the recipe accepts (`6.13`).
 2. Resolve the full target/impact set and validate every operation against the
    recipe's path/value/action allowlist.
 3. Read each target freshly; verify UID, relevant spec values, generation,
@@ -1747,6 +1759,17 @@ record cannot be written, do not start new mutations; passive diagnosis remains
 available. This new operation store is separate from the best-effort existing
 action-start journal and contains no persisted approval grant.
 
+Every recipe declares its recovery properties rather than leaving them to be
+inferred at the moment they are needed: whether compensation exists and of what
+kind, whether the operation risks data loss, whether rollback is safe and under
+which conditions, and the manual recovery steps when it is not. These are shown
+in the approval preview, because "this cannot be undone" is something to know
+before approving rather than after. The prose in Blocks 3 to 5 already contains
+the honest answers — scaling down can discard in-memory state, a Helm revert
+re-runs hooks, a reverted ConfigMap does not reload its consumers, a reverted
+source change may no longer apply to a moved base — and this turns them into a
+required field per Appendix B row instead of a paragraph a reader may miss.
+
 After process restart, list unfinished operations with exact target identities.
 Resume read-only reconciliation on request. Do not automatically continue a
 partially executed plan or clean up resources from a different cluster.
@@ -1803,6 +1826,72 @@ Session end before a terminal outcome leaves the operation record in its last
 known state for `6.10`'s restart path; it never upgrades to success by default.
 Exactly one mutating plan per process (`6.6`) means at most one verification is
 active, so this introduces no new concurrency.
+
+### 6.13 Known intent and its sources
+
+Every recipe in Appendix B requires intent, and until now the plan used the word
+without defining it. Intent is the third input to a plan and the one that cannot
+be observed: evidence says what the cluster is, a rule says what is wrong, and
+intent says what the value was supposed to be. A system that infers intent is a
+confident patch generator, so intent is recorded, attributed, and never derived.
+
+An `IntentRecord` carries:
+
+| Field                    | Meaning                                             |
+| ------------------------ | --------------------------------------------------- |
+| `id`, `schema_version`   | Stable reference within a session and its export    |
+| `subject`                | The exact identity and field path the value governs |
+| `kind`                   | The source kind below                               |
+| `value`, `value_digest`  | The intended value and its canonical digest         |
+| `provenance`             | Repository and revision, document ID, or operator   |
+| `stated_by`, `stated_at` | Who or what established it, and when                |
+| `expires_at`             | When it must be re-established, where applicable    |
+| `confidence`             | `verified`, `asserted`, or `weak`                   |
+| `conflicts`              | Other intent record IDs covering the same subject   |
+
+Accepted source kinds, and what each may authorize:
+
+| Kind                  | Established by                                     | Confidence ceiling |
+| --------------------- | -------------------------------------------------- | ------------------ |
+| `operator-input`      | A value the operator typed, with the plan shown    | `asserted`         |
+| `git-source`          | A field read from a resolved repository revision   | `verified`         |
+| `helm-values`         | A supplied value in a resolved release revision    | `verified`         |
+| `approved-contract`   | A configured service/API contract document         | `verified`         |
+| `known-good-revision` | A field from an operator-identified prior revision | `asserted`         |
+| `runbook`             | A value in an approved versioned runbook           | `weak`             |
+| `external-catalog`    | A configured service catalog or CMDB entry         | `asserted`         |
+
+Nothing else is intent. Specifically not: a value from a sibling or nearby
+resource, a majority among replicas, an annotation or label, a comment in a
+manifest, a value appearing in a log or event, a plugin report, a model
+response, a previously observed value with no operator identification, or a
+default that would make the operation succeed. Each of those may be _displayed_
+as a candidate for the operator to confirm, and confirming it creates an
+`operator-input` record with the operator as its author. The distinction is who
+is accountable for the value, and the record is what makes that answerable later.
+
+Rules:
+
+- A recipe declares the kinds it accepts. `restore-known-service-target-port`
+  accepts `approved-contract`, `git-source`, `helm-values`, and `operator-input`;
+  it does not accept `runbook` or `known-good-revision`, because a port that once
+  worked is not a port that is correct.
+- Absence of intent is `awaiting-input` (`1.4`), never a guess and never a
+  lower-confidence substitution from a kind the recipe does not accept.
+- Two records covering the same subject with different values is a conflict.
+  Show both with their provenance and prepare nothing; a plan cannot be compiled
+  against a contested value, and resolving the conflict is an operator decision.
+- Intent is bound into the approval (`6.6`) by record ID and value digest.
+  Re-reading the source and finding a different value invalidates the approval
+  exactly as a changed resource does.
+- Intent expires. A `git-source` record is valid for the revision it was read
+  from; a force-push, a new commit touching the field, or a stale base revision
+  invalidates it. An `operator-input` record is valid for the session that
+  created it and is never restored by an import (`8.7`).
+- Intent is evidence about people and systems, not about the cluster. It is
+  recorded alongside the operation record (`9.14`), included in reports, and
+  subject to the same redaction rules as any other value (`9.13`) — an intended
+  value can itself be a credential.
 
 ## Block 7 — AI API integration, evidence disclosure, and constrained tool use
 
@@ -2233,6 +2322,12 @@ max_provider_queries = 8
 max_active_probes = 0
 include_logs = true               # local collection; not AI disclosure
 include_metrics = true
+
+[fix.rules]
+# Per-rule overrides; absent means the shipped default. A disabled rule emits
+# nothing and is reported as disabled rather than as a passing check.
+"container.cpu.saturation" = { enabled = false }
+"storage.capacity" = { lookback = "6h", severity = "warn" }
 
 [fix.history]
 enabled = false                  # diagnostic history; operation records separate
@@ -2793,6 +2888,114 @@ do with the operator's identity, and Sofka's own policy bounds it further, but
 neither is a substitute for RBAC on the cluster and neither constrains what that
 operator can do with `kubectl`.
 
+### 9.13 Sensitive data outside Secrets
+
+`7.4` excludes Secret payloads from AI disclosure and `3.5` never persists them.
+That is the easy half. Sensitivity is a property of a value, not of the Kubernetes
+kind that holds it, and the carriers below routinely hold credentials in clusters
+that have never mishandled a Secret object:
+
+Helm supplied values and rendered manifests, ConfigMap data, environment
+variables and `envFrom` expansions, container command and args, annotations and
+labels, source diffs and repository files, runbook excerpts, log and event text,
+the operator's own symptom text, and plugin report payloads.
+
+The policy is the same in every one of them: structured fields are allowlisted
+by path, and everything not on an allowlist is `potentially-sensitive` and is
+withheld by default from display detail, local history, exports, and AI. Name
+heuristics over keys such as password, token, secret, key, credential, and
+connection string are a safety net for free text, never the boundary — a value
+called `endpoint` can be a signed URL.
+
+Per carrier:
+
+- Helm values and rendered manifests follow `5.8`: which keys changed, at what
+  path, with values withheld unless allowlisted, and the withheld count shown.
+- ConfigMap keys are metadata and may be shown; ConfigMap values are
+  potentially-sensitive. A rule needs to know that a key exists far more often
+  than it needs the value, and `3.5` is built on exactly that distinction.
+- Environment variables are shown by name, with values withheld. `valueFrom`
+  references are shown as references, which is what a rule reasons about anyway.
+- Source diffs pass through the same reduction before display or export; a diff
+  is a rendering of file content, not a safer category of it.
+- Free text, logs, events, symptom text, runbooks, and plugin reports keep
+  `7.4`'s rule: category approval, exact payload preview, redaction counts, and
+  an explicit note when evidence was omitted because it could not be reduced.
+
+Local storage follows the same line: potentially-sensitive values are not
+written to history by default, which is the existing intent behind
+`include_raw_logs = false` generalized to every carrier. A withheld value is
+always rendered as a withheld value with its path, never silently dropped, so
+neither an operator nor a later reader mistakes redaction for absence.
+
+Operators can adjust this locally, in both directions:
+
+```toml
+[fix.redaction]
+allow_paths = ["data.log_level", "values.image.tag"]
+deny_paths = ["values.*.password"]
+show_values_in_history = false
+```
+
+An allowlist entry is a local decision with local consequences. It affects
+display, history, and export; disclosure to an AI provider still requires its own
+category approval and preview (`7.3`), because widening what Sofka may show the
+operator is not consent to send it somewhere else.
+
+### 9.14 Local durable state
+
+Two of this plan's hardest safety rules depend on a storage layer it has not
+specified: no mutation without a durable operation record (`6.10`), and no AI
+request without a durable disclosure record (`7.11`). Both are only as good as
+what happens when the disk is full, the file is corrupt, or the process died
+mid-write.
+
+Stores live under Sofka's existing state directory, each an append-only JSONL
+file or directory: `operations/`, `disclosures/`, `incidents/` (fingerprints,
+recurrence counts, cooldowns from `2.12`), `history/`, `locks/`, and `exports/`.
+JSONL rather than an embedded database: the workload is a single local writer
+appending small records and reading them back in order, which needs no query
+engine, no new dependency, and no schema migration engine. Revisit that choice
+only with a concrete query requirement, not in anticipation of one.
+
+Record encoding is canonical: UTF-8 JSON with sorted keys and no insignificant
+whitespace, so a record's SHA-256 digest is stable across writers and versions.
+Every record carries a `schema_version`. A reader preserves unknown fields when
+it rewrites a record and never silently drops them; a record whose version is
+newer than the build understands is read-only, and the session says so.
+
+Durability is matched to what the record gates. Ordinary history goes through
+the existing ordered off-thread writer in `src/state_writer.rs`, which already
+coalesces bursts and drains without blocking teardown on a stalled filesystem.
+The operation and disclosure records do not: they are written and flushed
+synchronously on the calling path, before the request they authorize, using the
+atomic write helper in `src/atomicfile.rs`. A queued record is not a durable
+record, and the entire point of `6.10` is the ordering.
+
+Failure behavior:
+
+- Unwritable or full: no new mutations and no AI requests, stated visibly with
+  the reason. Passive diagnosis continues unaffected.
+- Truncated trailing record after a crash: expected. Truncate on read, report
+  the recovered count, and continue.
+- Corrupt earlier record: quarantine the file by renaming it, start a fresh one,
+  and surface a warning. Never delete it; it may be the only evidence of what a
+  previous session submitted.
+- Restart with unfinished operations: list them with target identities for
+  `6.10`'s read-only reconciliation. Never auto-resume.
+
+Files are created with owner-only permissions and directories owner-only where
+the platform supports it; document the actual Windows behavior rather than
+assuming the Unix result. Retention is per store, compaction rewrites through
+the same atomic replace, and a deletion that fails is visible rather than
+assumed. There is no encryption at rest: that is the operating system's layer,
+and claiming otherwise would invite storing values that `9.13` says not to keep.
+
+The lock in `locks/` records pid and process start time so a stale lock from a
+crashed process is distinguishable from a live one. It claims the local machine
+only, exactly as `6.6` states, and its presence is never treated as a
+cluster-wide guarantee.
+
 ## Block 10 — Implementation sequence, worked incidents, delivery gates, and references
 
 ### 10.1 Delivery principle
@@ -2822,6 +3025,8 @@ Dependencies: none; this plan is the input to the discussion.
       harness for fixtures, corpus runs, regression tests, and bug reports.
 - [ ] Seed Appendices A and B with the first-release rows; a family absent from
       Appendix A is not claimed as supported at any later phase.
+- [ ] Adopt Appendix D's lifecycle states, so every later row has a defined way
+      in, a defined promotion gate, and a defined way out.
 - [ ] Record startup/RSS/release-size baselines per supported platform.
 - [ ] Agree that default `:fix` is passive, AI is off, and production repair
       remains assisted until recipe-specific gates are met.
@@ -2910,6 +3115,8 @@ Dependencies: Phases 2 and 4 for the initial Service recipe.
 Likely files: proposed `src/fix/plan.rs`, `recipes/`, `policy.rs`, app view and docs.
 
 - [ ] Define plan/step schema, intent binding, preconditions, impact, and verification.
+- [ ] Implement `IntentRecord` (`6.13`) with the source kinds the first recipe
+      accepts, conflict handling, expiry, and binding into approval.
 - [ ] Implement `restore-known-service-target-port` as the first preview-only recipe.
 - [ ] Require an operator-supplied or verified source contract for the intended port;
       reject guessed values and ambiguous backend ownership.
@@ -2927,6 +3134,9 @@ Dependencies: Phase 5.
 - [ ] Implement fresh preflight, dry-run where supported, exact approval, and
       concurrency-protected submission for the first recipe.
 - [ ] Extend confirmation return state to the Fix view.
+- [ ] Implement the durable state layer from `9.14` first: append-only stores,
+      canonical records, synchronous flush on the mutation path, corruption and
+      disk-full behavior. Nothing below it can be safe without it.
 - [ ] Add durable minimal operation records, unknown-outcome reconciliation,
       cancellation semantics, and restart recovery display.
 - [ ] Implement metadata verification and one explicit application probe contract.
@@ -3162,8 +3372,12 @@ the passive first slice described above.
 
 - [ ] `:fix` has a complete useful deterministic path with no external runtime/API.
 - [ ] Every finding cites real evidence and distinguishes partial/forbidden/stale input.
-- [ ] Every supported recipe states exact intent, impact, authorization, preconditions,
-      verification, and failure handling.
+- [ ] Every supported recipe states the intent kinds it accepts, impact,
+      authorization, preconditions, verification, recovery, and failure handling.
+- [ ] No value reaches display, history, export, or a provider without passing
+      the sensitive-data reduction in `9.13`.
+- [ ] Operation and disclosure records are durable before the request they
+      authorize, and their absence blocks that request.
 - [ ] Existing readonly and underlying action guardrails cannot be bypassed.
 - [ ] No model/plugin/log/runbook text can directly select an executable command.
 - [ ] AI is explicitly configured, disclosed, bounded, attributed, and optional.
@@ -3269,28 +3483,31 @@ observed-generation analysis in `4.12`, which makes no family-specific claim.
 
 A recipe is executable only with a row here. A finding, a model answer, a plugin
 report, or an imported bundle may request one of these IDs; none of them may
-supply an operation that is not one of these rows. `Intent` names where the
-desired value comes from: a recipe whose intent source is unavailable produces a
-handoff, not a guess.
+supply an operation that is not one of these rows. `Intent` lists the source
+kinds from `6.13` the recipe accepts, in the vocabulary defined there; a recipe
+with no accepted intent record available produces a handoff, not a guess.
 
 Risk classes are from `6.3`. `Phase` is when the row may first execute; rows
 reachable earlier as preview-only say so.
 
-| Recipe ID                           | From                       | Operation                 | Risk     | Intent                         | Verification                    | Phase |
-| ----------------------------------- | -------------------------- | ------------------------- | -------- | ------------------------------ | ------------------------------- | ----- |
-| `collect-additional-evidence`       | any rule                   | CollectAdditionalEvidence | D0       | rule prerequisite              | evidence or recorded gap        | 2     |
-| `run-approved-probe`                | network/probe rules        | RunApprovedProbe          | D1       | approved source/destination    | result with its perspective     | 4     |
-| `restore-known-service-target-port` | `network.service.backends` | PatchKnownFields          | R1       | contract or operator input     | endpoints converge, app check   | 6     |
-| `propose-source-change`             | most rules                 | SourceChangeProposal      | R1 local | verified source mapping        | revision deployed, checks pass  | 7     |
-| `resume-paused-rollout`             | `workload.rollout.blocked` | PatchKnownFields          | R2       | pause confirmed accidental     | rollout completes               | 6     |
-| `request-rollout-restart`           | `container.crash.loop`     | RequestRolloutRestart     | R2       | operator transience hypothesis | availability floor, no restarts | 6     |
-| `scale-workload`                    | autoscaling rules          | ScaleWorkload             | R2       | capacity intent                | ready replicas, stated benefit  | 6     |
-| `request-reconcile`                 | `5.2` ownership            | RequestReconcile          | R2       | ownership resolved             | expected revision reconciled    | 7     |
-| `correct-image-reference`           | `container.image.pull`     | SourceChangeProposal      | R2       | approved digest                | container starts, rollout done  | 7     |
-| `adjust-resource-budget`            | `container.memory.oom`     | SourceChangeProposal      | R2       | reviewed sizing evidence       | no OOM in window (mitigation)   | 7     |
+| Recipe ID                           | From                       | Operation                 | Risk     | Intent                        | Verification                    | Phase |
+| ----------------------------------- | -------------------------- | ------------------------- | -------- | ----------------------------- | ------------------------------- | ----- |
+| `collect-additional-evidence`       | any rule                   | CollectAdditionalEvidence | D0       | none                          | evidence or recorded gap        | 2     |
+| `run-approved-probe`                | network/probe rules        | RunApprovedProbe          | D1       | operator-input                | result with its perspective     | 4     |
+| `restore-known-service-target-port` | `network.service.backends` | PatchKnownFields          | R1       | contract, git, helm, operator | endpoints converge, app check   | 6     |
+| `propose-source-change`             | most rules                 | SourceChangeProposal      | R1 local | git, helm, operator-input     | revision deployed, checks pass  | 7     |
+| `resume-paused-rollout`             | `workload.rollout.blocked` | PatchKnownFields          | R2       | operator-input                | rollout completes               | 6     |
+| `request-rollout-restart`           | `container.crash.loop`     | RequestRolloutRestart     | R2       | operator-input                | availability floor, no restarts | 6     |
+| `scale-workload`                    | autoscaling rules          | ScaleWorkload             | R2       | operator-input, git           | ready replicas, stated benefit  | 6     |
+| `request-reconcile`                 | `5.2` ownership            | RequestReconcile          | R2       | operator-input                | expected revision reconciled    | 7     |
+| `correct-image-reference`           | `container.image.pull`     | SourceChangeProposal      | R2       | git, helm, operator-input     | container starts, rollout done  | 7     |
+| `adjust-resource-budget`            | `container.memory.oom`     | SourceChangeProposal      | R2       | operator-input                | no OOM in window (mitigation)   | 7     |
 
 `restore-known-service-target-port` is preview-only from Phase 5 and executable
-from Phase 6; every other row is preview-only until its listed phase.
+from Phase 6; every other row is preview-only until its listed phase. Intent
+kinds abbreviate `6.13`'s vocabulary: `contract` is `approved-contract`, `git`
+is `git-source`, `helm` is `helm-values`. No row accepts `runbook`,
+`known-good-revision`, or `external-catalog` in the first release.
 
 Deliberately not recipes, in any phase of this plan: Helm rollback, Lease
 deletion, finalizer removal, force delete, PVC delete or recreate, node drain or
@@ -3322,3 +3539,68 @@ symptom at the same time (`3.17`); the session outcome is then `inconclusive`,
 and the report says both. Mutation without verification is never more than
 `mitigated`, and a verification that runs out of budget or window is
 `inconclusive` rather than either success or failure.
+
+## Appendix D — Rule and recipe lifecycle
+
+Appendices A and B say what is supported today. This one says how a row gets
+there, how it is promoted, and how it is removed when it turns out to be wrong.
+Without it the registries are a snapshot with no process, and the first noisy
+rule has no exit other than a release.
+
+States, in order:
+
+| State                 | Meaning                                              |
+| --------------------- | ---------------------------------------------------- |
+| `proposed`            | Agreed in discussion; no code                        |
+| `fixtures-ready`      | Fixtures and negative cases exist; evaluator may not |
+| `preview-only`        | Emits findings or compiles plans; cannot execute     |
+| `assisted-executable` | Executes with approval; Appendix B row is live       |
+| `policy-eligible`     | May be named by an automation policy (`8.6`)         |
+| `deprecated`          | Still evaluates, marked; scheduled for removal       |
+| `retired`             | Removed; ID never reused                             |
+
+Entry requirements, each on top of the previous:
+
+- `fixtures-ready`: positive, superficially-similar-healthy, missing-mandatory,
+  forbidden-versus-absent, stale, replaced-object, and multi-fault fixtures from
+  `9.6`, with the expected facts and the forbidden conclusions written down.
+- `preview-only`: a versioned evaluator, a stable rule ID, declared evidence
+  prerequisites and cost bound, declared unsupported cases, an Appendix A row,
+  and user documentation.
+- `assisted-executable`: a reviewed recipe with accepted intent kinds (`6.13`),
+  preconditions, impact computation, authority mapping, verification, a
+  its recovery declaration (`6.10`), the Block 9 executor tests, and a
+  real-cluster scenario in `9.10`.
+- `policy-eligible`: measured results on held-out incidents, a published
+  verified-recovery rate for that recipe, no unsafe recommendation in the
+  release suite, and demonstrated behavior under concurrent edits and unknown
+  outcomes. Time in `assisted-executable` with real use is the evidence; a
+  passing test suite is not.
+
+Promotion is a maintainer decision recorded in the discussion that the repository
+already requires for feature work, and it lands as a documented change to the
+appendix row rather than as a quiet behavior change.
+
+Demotion is not a scheduled activity. Any of these returns a row to
+`preview-only` immediately, in a patch release if necessary: precision below the
+published gate on the held-out cohort, a confirmed incorrect causal claim, an
+unsafe recommendation, a false declaration of recovery, or an execution that
+affected a target outside its computed impact set. A demoted recipe leaves its
+rule in place; losing the ability to act is not a reason to lose the diagnosis.
+
+Suspension is the faster, local lever: a noisy or wrong rule can be disabled per
+rule ID in `[fix.rules]` without waiting for a release, and a disabled rule is
+reported as disabled rather than silently passing. Operators should not have to
+choose between a wrong finding and no `:fix`.
+
+Versioning follows observable behavior, not code churn. A rule version changes
+when what it claims or when it fires changes; a recipe version changes when its
+accepted intent, touched fields, preconditions, impact, or verification change.
+Automation policies pin both (`6.11`), so a version bump stops unattended
+execution until the policy is deliberately updated — which is the intended
+friction, not an inconvenience to design around.
+
+Deprecation runs for one release with the marker visible in findings and
+reports. Retirement removes the evaluator and retires the ID under Appendix A's
+stability rule: a later bundle referencing it replays as unrecognized evidence,
+never as whatever rule inherited its subject matter.
