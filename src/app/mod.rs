@@ -358,7 +358,11 @@ pub struct PortForward {
 
 impl PortForward {
     pub fn label(&self) -> String {
-        format!("{} {} -n {}", self.target, self.ports, self.ns)
+        if self.ns.is_empty() {
+            format!("{} {}", self.target, self.ports)
+        } else {
+            format!("{} {} -n {}", self.target, self.ports, self.ns)
+        }
     }
 
     pub fn state(&self) -> crate::k8s::portforward::ForwardState {
@@ -487,6 +491,8 @@ impl Cascade {
 enum ConfirmAction {
     /// Attach to a Talos VM's serial console (`s` on `:vm`).
     TalosConsole { vm: talos_vms::Vm },
+    /// Serve a Talos VM's VNC console on a local port (`f` on `:vm`).
+    TalosVnc { vm: talos_vms::Vm },
     /// Start, stop, or reboot Talos VMs (`t` on `:vm`).
     TalosPower {
         op: talos_vms::PowerOp,
@@ -3120,6 +3126,9 @@ pub struct App {
     helm_runner: HelmRunner,
     /// Runs `talosctl` power requests; a stub in tests.
     talos_runner: HelmRunner,
+    /// Starts the `talosctl hypervisor vnc` relay behind a VNC forward; a stub
+    /// in tests.
+    talos_vnc_spawner: talos_vms::VncSpawner,
     /// Active column layout for the current view; rebuilt by
     /// [`App::refresh_view_spec`] whenever kind/views/wide change.
     spec: crate::columns::ViewSpec,
@@ -3516,6 +3525,7 @@ impl App {
             update_fetcher: default_update_fetcher,
             helm_runner: std::sync::Arc::new(|argv| Box::pin(actions::run_helm(argv))),
             talos_runner: std::sync::Arc::new(|argv| Box::pin(talos_vms::run_talosctl(argv))),
+            talos_vnc_spawner: std::sync::Arc::new(talos_vms::spawn_vnc),
             spec: crate::columns::build_spec("", "", None, None, false),
             pinned_columns: None,
             preview: preview::PreviewState::default(),

@@ -582,10 +582,14 @@ fields are optional:
 
 ```toml
 [talos]
+command = "~/bin/talosctl" # the talosctl to run
 talosconfig = "~/clusters/prod/talosconfig" # passed as --talosconfig
 context = "prod" # passed as --context
 ```
 
+- `command` defaults to `talosctl` from `PATH`. The VM console, serial log,
+  power, and VNC need v1.15 or newer; sofka names the binary and its version
+  when it is older. A leading `~` is the home directory.
 - `talosconfig` defaults to what `talosctl` uses itself: `$TALOSCONFIG`, then
   `~/.talos/config`. A leading `~` is the home directory.
 - `context` defaults to the talosconfig context named after the kubeconfig

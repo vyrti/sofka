@@ -1251,6 +1251,27 @@ impl Drop for PortForwardHandle {
     }
 }
 
+impl PortForwardHandle {
+    /// A forward another process serves, such as `talosctl hypervisor vnc`:
+    /// `task` owns the process and reports on `state`. Suspend and resume do
+    /// nothing; stopping aborts the task, which kills the process with it.
+    pub fn external(
+        local_port: u16,
+        state: watch::Receiver<ForwardState>,
+        task: JoinHandle<()>,
+    ) -> Self {
+        let (shutdown, _) = watch::channel(false);
+        let (control, _) = mpsc::unbounded_channel();
+        PortForwardHandle {
+            local_port,
+            state,
+            shutdown,
+            control,
+            task: Some(task),
+        }
+    }
+}
+
 /// Optional callback invoked whenever the forward's [`ForwardState`] changes
 /// (e.g. to wake the TUI event loop immediately).
 pub type StateNotify = Arc<dyn Fn() + Send + Sync>;

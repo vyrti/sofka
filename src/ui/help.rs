@@ -252,7 +252,7 @@ pub(crate) fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String
     ));
     lines.push(bind(
         ":vm · :vms",
-        "Talos VMs: s console · l serial log · t start/stop/reboot · X explain · d describe",
+        "Talos VMs: s console · l serial log · t power · f VNC · X explain · d describe",
     ));
     lines.push(bind(
         ":xray · :diff [@ctx [ns]]",

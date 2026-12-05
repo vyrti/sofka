@@ -684,14 +684,20 @@ include those conditions. Row filters can search the route paths.
   serial console (a line says to press Enter for a prompt; `Ctrl-]` detaches
   and returns to sofka), `l` follows the serial log in the log view, `t` opens
   a menu to start, stop, force stop, reboot, or force reboot the selected or
-  marked VMs, `X` explains why a VM is not running as wanted (Talos errors,
+  marked VMs, `f` serves the VM's VNC console on the first free localhost port
+  from 5900 (`talosctl hypervisor vnc`, listed and stopped in `:pf` like any
+  port-forward; the VM's `VirtualMachineConfig` must enable VNC), `X` explains
+  why a VM is not running as wanted (Talos errors,
   power overrides, guest addresses, disks, the cloud-init seed, the libvirt
   domain), `d` describes it, and `o` opens its node. Power changes last until
   the node reboots and never touch the machine config; everything but Start
-  asks first. The console and power actions are refused in read-only mode
-  and pass guardrails: the console the `shell` rule, power the `vm-power`
-  rule, both matched against `vm`. They and the serial log need talosctl
-  v1.15 or newer and Talos `os:admin` access. Delete and edit say where VMs
+  asks first. The console, VNC, and power actions are refused in read-only
+  mode and pass guardrails: the console and VNC the `shell` rule, power the
+  `vm-power` rule, all matched against `vm`. They and the serial log need
+  talosctl v1.15 or newer and Talos `os:admin` access. Each read asks the
+  `talosctl` it uses for its version: an older one is named, with its path,
+  on the status bar and when one of these keys is pressed. Set
+  `[talos] command` when the `talosctl` on `PATH` is not the one to use. Delete and edit say where VMs
   are declared instead: their `VirtualMachineConfig` in the machine config.
   Other keys, commands, and plugins that act on Kubernetes objects are
   disabled on these rows.

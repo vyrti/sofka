@@ -62,9 +62,11 @@ fn read(app: &mut App, rows: Vec<DynamicObject>, warnings: &[&str]) {
             nodes: 1,
             warnings: warnings.iter().map(|w| w.to_string()).collect(),
             target: crate::app::talos_vms::Target {
+                command: "talosctl".into(),
                 talosconfig: Some("/home/me/talosconfig".into()),
                 context: Some("prod".into()),
             },
+            client: None,
         }),
     });
 }
@@ -155,7 +157,7 @@ async fn vm_rows_refuse_kubernetes_object_keys_and_read_again_on_r() {
     type_resource_query(&mut app, "vm");
     read(&mut app, vec![vm("web", "ready", "running")], &[]);
 
-    for key in ['a', 'f', 'u', 'T', 'E'] {
+    for key in ['a', 'u', 'T', 'E'] {
         app.handle_key(press(KeyCode::Char(key))).unwrap();
         assert_eq!(app.mode, Mode::Table, "{key}");
         assert_eq!(app.flash, BLOCKED, "{key}");
@@ -324,6 +326,7 @@ async fn talos_config_follows_the_resolved_config() {
     assert_eq!(
         app.talos.config,
         crate::config::TalosConfig {
+            command: None,
             talosconfig: Some("~/tc".into()),
             context: Some("prod".into()),
         }
@@ -580,4 +583,131 @@ async fn o_opens_the_vms_node() {
     app.handle_key(press(KeyCode::Char('o'))).unwrap();
     assert_eq!(app.kind_plural, "nodes");
     assert_eq!(app.fields.as_deref(), Some("metadata.name=talos-1"));
+}
+
+/// Feed a read whose `talosctl` reported `version`.
+fn read_with_client(app: &mut App, version: &str) {
+    let claim = current_claim(app);
+    let client = crate::app::talos_vms::Talosctl {
+        path: "/opt/homebrew/bin/talosctl".into(),
+        version: version.into(),
+    };
+    let mut warnings = Vec::new();
+    if !client.has_vm_commands() {
+        warnings.push(client.too_old());
+    }
+    app.handle_msg(Msg::TalosVms {
+        generation: app.generation,
+        claim,
+        snapshot: Box::new(Snapshot {
+            rows: vec![vnc_vm("web")],
+            nodes: 1,
+            warnings,
+            target: crate::app::talos_vms::Target::default(),
+            client: Some(client),
+        }),
+    });
+}
+
+fn vnc_vm(name: &str) -> DynamicObject {
+    let mut row = vm(name, "ready", "running");
+    row.data["talos"]["spec"]["console"] = json!({"serial": true, "vnc": true});
+    row
+}
+
+#[tokio::test]
+async fn an_old_talosctl_is_named_instead_of_failing_obscurely() {
+    let too_old = "talosctl v1.14.7 at /opt/homebrew/bin/talosctl has no VM console, log, power, or VNC: install v1.15 or newer, or set [talos] command";
+    let (mut app, _rx) = talos_app();
+    type_resource_query(&mut app, "vm");
+    read_with_client(&mut app, "v1.14.7");
+    assert_eq!(app.flash, format!("1 VM on 1 Talos node · {too_old}"));
+    assert!(app.flash_err);
+    for key in ['s', 'l', 't', 'f'] {
+        app.handle_key(press(KeyCode::Char(key))).unwrap();
+        assert_eq!(app.mode, Mode::Table, "{key}");
+        assert_eq!(app.flash, too_old, "{key}");
+        assert!(app.pending.is_none());
+    }
+    assert!(app.port_forwards.is_empty());
+
+    let (mut app, _rx) = talos_app();
+    type_resource_query(&mut app, "vm");
+    read_with_client(&mut app, "v1.15.0-beta.1");
+    assert_eq!(app.flash, "1 VM on 1 Talos node");
+    app.handle_key(press(KeyCode::Char('s'))).unwrap();
+    assert!(matches!(app.pending, Some(Suspend::Console { .. })));
+}
+
+/// The VNC relays the app starts, recorded instead of run.
+type Started = Arc<Mutex<Vec<Vec<String>>>>;
+
+fn vnc_view(rows: Vec<DynamicObject>) -> (App, Receiver<Msg>, Started) {
+    let (mut app, rx) = talos_app();
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let seen = started.clone();
+    app.talos_vnc_spawner = Arc::new(move |argv, state, vm, _tx| {
+        seen.lock().unwrap().push(argv);
+        let _ = state.send(crate::k8s::portforward::ForwardState::Active {
+            pod: vm,
+            remote_port: 5900,
+        });
+        tokio::spawn(std::future::pending())
+    });
+    // 5900 is taken, as by another viewer's relay.
+    app.pf_port_binder = Arc::new(|_, port| {
+        if port == 5900 {
+            Err(std::io::ErrorKind::AddrInUse.into())
+        } else {
+            Ok(())
+        }
+    });
+    type_resource_query(&mut app, "vm");
+    read(&mut app, rows, &[]);
+    (app, rx, started)
+}
+
+#[tokio::test]
+async fn f_serves_the_vnc_console_as_a_port_forward() {
+    let (mut app, _rx, started) = vnc_view(vec![vnc_vm("web")]);
+    app.handle_key(press(KeyCode::Char('f'))).unwrap();
+    assert_eq!(
+        *started.lock().unwrap(),
+        [command(&["hypervisor", "vnc", "--port=5901", "--", "web"])]
+    );
+    assert_eq!(
+        app.flash,
+        "VNC for web on talos-1 at 127.0.0.1:5901: point a VNC viewer there (vnc://127.0.0.1:5901); :pf stops it"
+    );
+    assert_eq!(app.port_forwards.len(), 1);
+    assert_eq!(app.port_forwards[0].label(), "vm/web 5901:vnc");
+    assert_eq!(app.port_forwards[0].local_port(), 5901);
+    assert!(app.port_forwards[0].state().is_active());
+    assert!(app.journal.lines().iter().any(|l| l.contains("vm vnc")));
+
+    app.handle_key(press(KeyCode::Char('f'))).unwrap();
+    assert_eq!(app.flash, "VNC for web is already at 127.0.0.1:5901 (:pf)");
+    assert_eq!(started.lock().unwrap().len(), 1);
+
+    type_resource_query(&mut app, "pf");
+    let screen = screen_text(&mut app, 140, 20);
+    assert!(screen.contains("vm/web 5901:vnc"), "{screen}");
+}
+
+#[tokio::test]
+async fn f_says_when_a_vm_has_no_vnc_console_and_obeys_read_only() {
+    let (mut app, _rx, started) = vnc_view(vec![vm("web", "ready", "running")]);
+    app.handle_key(press(KeyCode::Char('f'))).unwrap();
+    assert_eq!(
+        app.flash,
+        "VNC is off for web: set console.vnc in its VirtualMachineConfig"
+    );
+    assert!(app.port_forwards.is_empty());
+
+    let (mut app, _rx, _) = vnc_view(vec![vnc_vm("web")]);
+    app.readonly = true;
+    app.handle_key(press(KeyCode::Char('f'))).unwrap();
+    assert!(app.port_forwards.is_empty());
+    assert!(app.flash_err);
+    assert!(started.lock().unwrap().is_empty());
 }

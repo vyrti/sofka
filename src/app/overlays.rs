@@ -111,6 +111,7 @@ impl App {
         }
         match action {
             ConfirmAction::TalosConsole { vm } => self.talos_console(vm),
+            ConfirmAction::TalosVnc { vm } => self.start_talos_vnc(vm),
             ConfirmAction::TalosPower { op, vms } => self.do_talos_power(op, vms),
             ConfirmAction::Delete {
                 kind,

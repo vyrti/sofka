@@ -526,6 +526,7 @@ impl App {
                 self.scroll_preview(-preview::PREVIEW_SCROLL_STEP)
             }
             // `f`/Shift-F = port-forward.
+            (Some(Action::PortForward), _) if self.talos_vms_active() => self.request_talos_vnc(),
             (Some(Action::PortForward), _) => self.request_port_forward(),
             (Some(Action::Namespaces), _) => self.open_namespaces(),
             (Some(Action::Contexts), _) => self.open_contexts(),

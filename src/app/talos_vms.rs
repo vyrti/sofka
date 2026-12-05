@@ -19,8 +19,8 @@
 mod actions;
 mod report;
 
-pub(crate) use actions::run_talosctl;
-pub use actions::{MENU_ITEMS, PowerOp, Vm};
+pub use actions::{MENU_ITEMS, PowerOp, Vm, VncSpawner};
+pub(crate) use actions::{run_talosctl, spawn_vnc};
 
 use super::*;
 use k8s_openapi::api::core::v1::Node;
@@ -85,6 +85,7 @@ const ALLOWED: &[Action] = &[
     Action::Logs,
     Action::ShellOrScale,
     Action::ActionMenu,
+    Action::PortForward,
     Action::Node,
     Action::Mark,
     Action::MarkRange,
@@ -109,7 +110,7 @@ const ALLOWED: &[Action] = &[
 ];
 
 pub(super) const BLOCKED: &str =
-    "on a Talos VM: s console · l serial log · t power · X explain · d describe · y yaml · o node";
+    "on a Talos VM: s console · l serial log · t power · f VNC · X explain · d describe · o node";
 
 /// Why delete and edit are refused: the machine config owns every VM.
 const DECLARED: &str = "Talos VMs are declared in the machine config: change or remove their VirtualMachineConfig with talosctl";
@@ -137,6 +138,8 @@ pub(super) struct State {
     pending_open: Option<u64>,
     /// Where the last read pointed `talosctl`; row actions reuse it.
     pub(super) target: Option<Target>,
+    /// The `talosctl` the last read found, to refuse what it cannot do.
+    pub(super) client: Option<Talosctl>,
     /// A power action's result, shown ahead of the next read's summary.
     pub(super) note: Option<String>,
 }
@@ -150,6 +153,8 @@ pub struct Snapshot {
     pub warnings: Vec<String>,
     /// Where `talosctl` was pointed, for the row actions that follow.
     pub(crate) target: Target,
+    /// The `talosctl` that answered, when it reported a version.
+    pub(crate) client: Option<Talosctl>,
 }
 
 /// A Kubernetes node that runs Talos, and the address its API answers on.
@@ -159,12 +164,99 @@ pub(crate) struct TalosNode {
     pub address: IpAddr,
 }
 
-/// The talosconfig and context `talosctl` is pointed at. `None` leaves the
-/// choice to `talosctl` itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The `talosctl` binary and the talosconfig and context it is pointed at.
+/// `None` leaves the choice to `talosctl` itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {
+    pub command: String,
     pub talosconfig: Option<PathBuf>,
     pub context: Option<String>,
+}
+
+impl Default for Target {
+    fn default() -> Self {
+        Target {
+            command: "talosctl".into(),
+            talosconfig: None,
+            context: None,
+        }
+    }
+}
+
+/// The oldest `talosctl` with the hypervisor console, VM logs, power, and VNC.
+const VM_CLIENT: (u64, u64) = (1, 15);
+
+/// The `talosctl` a read found: where it is and which version it reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Talosctl {
+    pub path: String,
+    pub version: String,
+}
+
+impl Talosctl {
+    /// Whether this client has the VM commands, judged by `vMAJOR.MINOR`.
+    pub fn has_vm_commands(&self) -> bool {
+        version_number(&self.version).is_none_or(|v| v >= VM_CLIENT)
+    }
+
+    /// Why the VM commands are unavailable, naming the binary to replace.
+    pub fn too_old(&self) -> String {
+        format!(
+            "talosctl {} at {} has no VM console, log, power, or VNC: install v1.15 or newer, or set [talos] command",
+            self.version, self.path
+        )
+    }
+}
+
+/// `(major, minor)` of a `v1.15.0-beta.1` style version.
+pub(crate) fn version_number(version: &str) -> Option<(u64, u64)> {
+    let mut parts = version.trim().strip_prefix('v')?.split(['.', '-']);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// The version `talosctl version --client --short` prints.
+pub(crate) fn parse_client_version(stdout: &str) -> Option<String> {
+    stdout
+        .split_whitespace()
+        .find(|word| version_number(word).is_some())
+        .map(str::to_string)
+}
+
+/// Where `command` resolves: itself when it names a path, else the first
+/// match on `PATH`.
+fn locate(command: &str, path: Option<OsString>) -> String {
+    if command.contains(std::path::MAIN_SEPARATOR) || command.contains('/') {
+        return command.to_string();
+    }
+    path.iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join(command))
+        .find(|candidate| candidate.is_file())
+        .map_or_else(
+            || command.to_string(),
+            |found| found.to_string_lossy().into_owned(),
+        )
+}
+
+/// Ask the `talosctl` in `target` for its version. `None` when it does not
+/// answer; the reads report that on their own.
+async fn talosctl_version(target: &Target) -> Option<Talosctl> {
+    let output = timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(&target.command)
+            .args(["version", "--client", "--short"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let version = parse_client_version(&String::from_utf8_lossy(&output.stdout))?;
+    Some(Talosctl {
+        path: locate(&target.command, std::env::var_os("PATH")),
+        version,
+    })
 }
 
 /// What one `talosctl get` returned.
@@ -338,6 +430,19 @@ async fn read_talosconfig(path: &Path) -> Option<String> {
 /// another cluster entirely.
 async fn resolve_target(config: crate::config::TalosConfig, cluster: String) -> Target {
     let home = crate::config::home_dir();
+    let command = config
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map_or_else(
+            || "talosctl".to_string(),
+            |c| {
+                expand_home(c, home.as_deref())
+                    .to_string_lossy()
+                    .into_owned()
+            },
+        );
     let talosconfig = config
         .talosconfig
         .as_deref()
@@ -346,6 +451,7 @@ async fn resolve_target(config: crate::config::TalosConfig, cluster: String) -> 
         .map(|p| expand_home(p, home.as_deref()));
     if let Some(context) = config.context.filter(|c| !c.trim().is_empty()) {
         return Target {
+            command,
             talosconfig,
             context: Some(context.trim().to_string()),
         };
@@ -362,6 +468,7 @@ async fn resolve_target(config: crate::config::TalosConfig, cluster: String) -> 
         context = Some(cluster);
     }
     Target {
+        command,
         talosconfig,
         context,
     }
@@ -370,7 +477,7 @@ async fn resolve_target(config: crate::config::TalosConfig, cluster: String) -> 
 /// `talosctl` pointed at `target` and `addresses`. Values go after `=` so
 /// none can be read as a flag of its own.
 pub(crate) fn base_argv(target: &Target, addresses: &[IpAddr]) -> Vec<String> {
-    let mut argv = vec!["talosctl".to_string()];
+    let mut argv = vec![target.command.clone()];
     if let Some(path) = &target.talosconfig {
         argv.push(format!("--talosconfig={}", path.to_string_lossy()));
     }
@@ -752,6 +859,10 @@ async fn read(client: Client, config: crate::config::TalosConfig, cluster: Strin
         return snapshot;
     }
     let target = resolve_target(config, cluster).await;
+    snapshot.client = talosctl_version(&target).await;
+    if let Some(client) = snapshot.client.as_ref().filter(|c| !c.has_vm_commands()) {
+        snapshot.warnings.push(client.too_old());
+    }
     let get = |resource| talosctl(argv(&target, &nodes, resource));
     let (statuses, specs, names, disks, domains, overrides, cloud_inits) = tokio::join!(
         get(STATUSES),
@@ -845,6 +956,7 @@ impl App {
         self.talos.detection = Detection::Unknown;
         self.talos.pending_open = None;
         self.talos.target = None;
+        self.talos.client = None;
         self.talos.note = None;
         if !self.cluster.connected {
             return;
@@ -947,6 +1059,7 @@ impl App {
             message = format!("{note} · {message}");
         }
         self.talos.target = Some(snapshot.target);
+        self.talos.client = snapshot.client;
         if self.store.begin_reset() {
             self.clear_rows_cache();
         }
@@ -1049,6 +1162,7 @@ mod tests {
         let target = Target {
             talosconfig: Some(PathBuf::from("/home/me/-tc")),
             context: Some("prod".into()),
+            ..Target::default()
         };
         let nodes = [node("a", "10.0.0.1"), node("b", "fd00::2")];
         let full = argv(&target, &nodes, STATUSES);
@@ -1067,6 +1181,59 @@ mod tests {
         let bare = argv(&Target::default(), &nodes[..1], NODENAMES);
         assert_eq!(bare.len(), 5);
         assert!(!bare.iter().any(|a| a.starts_with("--context")));
+    }
+
+    #[test]
+    fn talosctl_versions_tell_which_client_has_the_vm_commands() {
+        assert_eq!(
+            parse_client_version("Client:\nTalos v1.15.0-beta.1\n").as_deref(),
+            Some("v1.15.0-beta.1")
+        );
+        assert_eq!(parse_client_version("nothing here"), None);
+        assert_eq!(version_number("v1.14.7"), Some((1, 14)));
+        assert_eq!(version_number("v2.0.0"), Some((2, 0)));
+        assert_eq!(version_number("1.15"), None);
+        let client = |version: &str| Talosctl {
+            path: "/opt/homebrew/bin/talosctl".into(),
+            version: version.into(),
+        };
+        assert!(!client("v1.14.7").has_vm_commands());
+        assert!(client("v1.15.0-beta.1").has_vm_commands());
+        assert!(client("v2.1.0").has_vm_commands());
+        assert_eq!(
+            client("v1.14.7").too_old(),
+            "talosctl v1.14.7 at /opt/homebrew/bin/talosctl has no VM console, log, power, or VNC: install v1.15 or newer, or set [talos] command"
+        );
+    }
+
+    #[test]
+    fn locate_names_the_binary_path_would_run() {
+        let dir = std::env::temp_dir().join(format!("sofka-talos-locate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (first, second) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("talosctl"), "").unwrap();
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(
+            locate("talosctl", Some(path.clone())),
+            second.join("talosctl").to_string_lossy()
+        );
+        assert_eq!(locate("/opt/x/talosctl", Some(path)), "/opt/x/talosctl");
+        assert_eq!(locate("talosctl", None), "talosctl");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn argv_starts_with_the_configured_command() {
+        let target = Target {
+            command: "/home/me/bin/talosctl".into(),
+            ..Target::default()
+        };
+        assert_eq!(
+            argv(&target, &[node("a", "10.0.0.1")], SPECS)[0],
+            "/home/me/bin/talosctl"
+        );
     }
 
     #[test]
@@ -1108,6 +1275,7 @@ mod tests {
     async fn explicit_context_skips_reading_the_talosconfig() {
         let target = resolve_target(
             crate::config::TalosConfig {
+                command: Some("~/bin/talosctl".into()),
                 talosconfig: Some("/nonexistent/talosconfig".into()),
                 context: Some(" prod ".into()),
             },
@@ -1117,6 +1285,9 @@ mod tests {
         assert_eq!(
             target,
             Target {
+                command: expand_home("~/bin/talosctl", crate::config::home_dir().as_deref())
+                    .to_string_lossy()
+                    .into_owned(),
                 talosconfig: Some(PathBuf::from("/nonexistent/talosconfig")),
                 context: Some("prod".into()),
             }
@@ -1135,7 +1306,7 @@ mod tests {
         .unwrap();
         let config = crate::config::TalosConfig {
             talosconfig: Some(path.to_string_lossy().into_owned()),
-            context: None,
+            ..Default::default()
         };
         let matched = resolve_target(config.clone(), "ovh-kube".into()).await;
         assert_eq!(matched.context.as_deref(), Some("ovh-kube"));
@@ -1342,6 +1513,7 @@ mod tests {
             nodes: 1,
             warnings: Vec::new(),
             target: Target::default(),
+            client: None,
         };
         assert_eq!(summary(&snapshot), ("1 VM on 1 Talos node".into(), false));
         snapshot.rows.clear();

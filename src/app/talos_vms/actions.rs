@@ -140,6 +140,117 @@ pub(crate) fn console_argv(target: &Target, vm: &Vm) -> Vec<String> {
     single(target, vm, &["hypervisor", "console"])
 }
 
+/// The VNC console relay on loopback `port`, until it is stopped.
+pub(crate) fn vnc_argv(target: &Target, vm: &Vm, port: u16) -> Vec<String> {
+    let port = format!("--port={port}");
+    single(target, vm, &["hypervisor", "vnc", &port])
+}
+
+/// Local ports tried for VNC, the protocol's own first.
+const VNC_PORTS: std::ops::RangeInclusive<u16> = 5900..=5999;
+
+/// Whether a VM's spec asks for a VNC console. Talos refuses a viewer
+/// otherwise, but only once one connects.
+pub(crate) fn vnc_enabled(obj: &DynamicObject) -> bool {
+    obj.data["talos"]["spec"]["console"]["vnc"]
+        .as_bool()
+        .unwrap_or(false)
+}
+
+/// Starts the task behind a VNC forward from its command line, the state to
+/// report on, the VM name, and the app's message channel.
+pub type VncSpawner = Arc<
+    dyn Fn(
+            Vec<String>,
+            tokio::sync::watch::Sender<crate::k8s::portforward::ForwardState>,
+            String,
+            Sender<Msg>,
+        ) -> JoinHandle<()>
+        + Send
+        + Sync,
+>;
+
+pub(crate) fn spawn_vnc(
+    argv: Vec<String>,
+    state: tokio::sync::watch::Sender<crate::k8s::portforward::ForwardState>,
+    vm: String,
+    tx: Sender<Msg>,
+) -> JoinHandle<()> {
+    tokio::spawn(serve_vnc(argv, state, vm, tx))
+}
+
+/// Serve `talosctl hypervisor vnc` as an external port-forward: ready once
+/// it reports its listener, an error when a viewer session fails or it exits.
+async fn serve_vnc(
+    argv: Vec<String>,
+    state: tokio::sync::watch::Sender<crate::k8s::portforward::ForwardState>,
+    vm: String,
+    tx: Sender<Msg>,
+) {
+    use crate::k8s::portforward::ForwardState;
+    let notify = |state: &tokio::sync::watch::Sender<ForwardState>, next: ForwardState| {
+        let _ = state.send(next);
+        let _ = tx.try_send(Msg::PortForwardUpdate);
+    };
+    let mut child = match tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            notify(&state, ForwardState::Error(spawn_error(&e)));
+            return;
+        }
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        return;
+    };
+    let mut buf = vec![0u8; 4096];
+    let mut pending = Vec::new();
+    let mut last = String::new();
+    loop {
+        let n = match stderr.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        pending.extend_from_slice(&buf[..n]);
+        let mut lines = Vec::new();
+        split_lines(&mut pending, &mut lines);
+        for line in lines {
+            let line = printable(&line).trim().to_string();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with("VNC listener ready") {
+                notify(
+                    &state,
+                    ForwardState::Active {
+                        pod: vm.clone(),
+                        remote_port: 5900,
+                    },
+                );
+            } else {
+                notify(&state, ForwardState::Error(line.clone()));
+            }
+            last = line;
+        }
+    }
+    let status = child.wait().await;
+    let reason = if last.is_empty() || last.starts_with("VNC listener ready") {
+        match status {
+            Ok(status) => format!("talosctl exited ({status})"),
+            Err(e) => format!("talosctl: {e}"),
+        }
+    } else {
+        last
+    };
+    notify(&state, ForwardState::Error(reason));
+}
+
 pub(crate) fn logs_argv(target: &Target, vm: &Vm, tail: i64) -> Vec<String> {
     let tail = format!("--tail={}", tail.max(1));
     single(target, vm, &["logs", "--kind=vm", &tail, "--follow"])
@@ -287,6 +398,22 @@ impl App {
         self.talos.target.clone().unwrap_or_default()
     }
 
+    /// Refuse an action the found `talosctl` is too old for, saying which
+    /// binary it was. Unknown versions are let through: `talosctl` reports.
+    fn talos_client_refuses(&mut self) -> bool {
+        let Some(message) = self
+            .talos
+            .client
+            .as_ref()
+            .filter(|c| !c.has_vm_commands())
+            .map(Talosctl::too_old)
+        else {
+            return false;
+        };
+        self.flash_warn(&message);
+        true
+    }
+
     /// Show `lines` as a document, the way `y` and `d` do on objects.
     fn open_talos_document(&mut self, title: String, lines: Vec<String>, yaml: bool) {
         self.set_return_mode();
@@ -368,7 +495,7 @@ impl App {
 
     /// `s`: attach to the VM's serial console, guarded like a pod shell.
     pub(in crate::app) fn request_talos_console(&mut self) {
-        if self.deny_readonly() {
+        if self.deny_readonly() || self.talos_client_refuses() {
             return;
         }
         let Some(vm) = self.selected_vm() else {
@@ -398,6 +525,9 @@ impl App {
 
     /// `l`: the VM's serial log, followed, in the log view.
     pub(in crate::app) fn open_talos_vm_logs(&mut self) {
+        if self.talos_client_refuses() {
+            return;
+        }
         let Some(vm) = self.selected_vm() else {
             return;
         };
@@ -415,7 +545,7 @@ impl App {
 
     /// `t`: the power menu for the marked VMs, or the selected one.
     pub(in crate::app) fn request_talos_power_menu(&mut self) {
-        if self.deny_readonly() {
+        if self.deny_readonly() || self.talos_client_refuses() {
             return;
         }
         let objects = self.action_target_objects();
@@ -494,6 +624,78 @@ impl App {
         });
     }
 
+    /// `f`: serve the VM's VNC console on a loopback port, listed in `:pf`.
+    /// It gives the guest's screen and keyboard, so it is guarded like `s`.
+    pub(in crate::app) fn request_talos_vnc(&mut self) {
+        if self.deny_readonly() || self.talos_client_refuses() {
+            return;
+        }
+        let Some(obj) = self.selected_ref() else {
+            return;
+        };
+        if !vnc_enabled(obj) {
+            let name = obj.metadata.name.clone().unwrap_or_default();
+            self.flash_warn(&format!(
+                "VNC is off for {name}: set console.vnc in its VirtualMachineConfig"
+            ));
+            return;
+        }
+        let Some(vm) = self.selected_vm() else {
+            return;
+        };
+        let targets = [(vm.name.clone(), String::new())];
+        let Some(level) = self.guard("shell", VIEW, &targets, ConfirmLevel::None) else {
+            return;
+        };
+        let label = format!("Serve the VNC console of {} on localhost?", vm.label());
+        let name = vm.name.clone();
+        self.begin_guarded(ConfirmAction::TalosVnc { vm }, label, level, name);
+    }
+
+    pub(in crate::app) fn start_talos_vnc(&mut self, vm: Vm) {
+        if self.deny_readonly() {
+            return;
+        }
+        let target = format!("vm/{}", vm.name);
+        if let Some(running) = self.port_forwards.iter().find(|pf| pf.target == target) {
+            let port = running.local_port();
+            self.flash_warn(&format!(
+                "VNC for {} is already at 127.0.0.1:{port} (:pf)",
+                vm.name
+            ));
+            return;
+        }
+        let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let Some(port) = VNC_PORTS
+            .clone()
+            .find(|port| (self.pf_port_binder)(loopback, *port).is_ok())
+        else {
+            self.flash_warn("no free local port for VNC in 5900-5999");
+            return;
+        };
+        self.note_action("vm vnc", format!("{} on 127.0.0.1:{port}", vm.label()));
+        let argv = vnc_argv(&self.talos_target(), &vm, port);
+        let (state, watch) =
+            tokio::sync::watch::channel(crate::k8s::portforward::ForwardState::Connecting);
+        let task = (self.talos_vnc_spawner)(argv, state, vm.name.clone(), self.tx.clone());
+        let handle = crate::k8s::portforward::PortForwardHandle::external(port, watch, task);
+        let last_state = handle.state();
+        self.port_forwards.push(PortForward {
+            context: self.cluster.context.clone(),
+            cluster_url: self.cluster.cluster_url.clone(),
+            ns: String::new(),
+            target,
+            ports: format!("{port}:vnc"),
+            config_name: None,
+            handle,
+            last_state,
+        });
+        self.set_flash(format!(
+            "VNC for {} at 127.0.0.1:{port}: point a VNC viewer there (vnc://127.0.0.1:{port}); :pf stops it",
+            vm.label()
+        ));
+    }
+
     /// A power request answered: say so, and read the VMs again to show it.
     pub(in crate::app) fn receive_talos_power(
         &mut self,
@@ -527,6 +729,7 @@ mod tests {
 
     fn target() -> Target {
         Target {
+            command: "talosctl".into(),
             talosconfig: Some(PathBuf::from("/home/me/tc")),
             context: Some("prod".into()),
         }
@@ -549,6 +752,10 @@ mod tests {
         assert_eq!(
             console_argv(&target(), &vm()),
             with(&["hypervisor", "console", "--", "web"])
+        );
+        assert_eq!(
+            vnc_argv(&target(), &vm(), 5901),
+            with(&["hypervisor", "vnc", "--port=5901", "--", "web"])
         );
         assert_eq!(
             logs_argv(&target(), &vm(), 300),

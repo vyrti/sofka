@@ -383,12 +383,15 @@ pub struct FleetConfig {
 ///
 /// ```toml
 /// [talos]
+/// command = "~/bin/talosctl"                   # default: talosctl from PATH
 /// talosconfig = "~/clusters/prod/talosconfig" # default: $TALOSCONFIG, then ~/.talos/config
 /// context = "prod"                             # default: the context named after the cluster
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct TalosConfig {
+    /// The `talosctl` binary, when the one on `PATH` is not the one to use.
+    pub command: Option<String>,
     /// Path to the talosconfig file passed to `talosctl --talosconfig`.
     pub talosconfig: Option<String>,
     /// Talosconfig context passed to `talosctl --context`.

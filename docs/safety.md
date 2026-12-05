@@ -32,7 +32,8 @@ decisions, matched against `certificatesigningrequests`), `restart`,
 rollout undo matched against the workload kind, or a Helm rollback matched
 against `helm`), `taint` (adding or removing taints on `nodes`), `label` and
 `annotate` (modifying resource labels or annotations), `shell` (`kubectl exec`
-and `kubectl attach`, and a Talos VM's serial console, matched against `vm`),
+and `kubectl attach`, and a Talos VM's serial or VNC console, matched against
+`vm`),
 `vm-power` (starting, stopping, or rebooting a Talos VM, matched against `vm`),
 `debug`, `node-debug`, `transfer` (a file upload into a pod), `edit` (native
 YAML edit on any resource, and decoded Secret editing), `secret-edit`
