@@ -156,6 +156,8 @@ pub struct Config {
     pub journal: JournalConfig,
     /// Optional live preview split pane for wide terminals — see [`PreviewConfig`].
     pub preview: PreviewConfig,
+    /// Talos API access for the `:vm` view — see [`TalosConfig`].
+    pub talos: TalosConfig,
 }
 
 impl Config {
@@ -372,6 +374,28 @@ pub fn forward_warnings(forwards: &[Forward]) -> Vec<String> {
 pub struct FleetConfig {
     /// Kubeconfig context names to summarize. Empty = the dashboard is off.
     pub contexts: Vec<String>,
+}
+
+/// Where the `:vm` view reads Talos Hypervisor virtual machines from. Both
+/// fields are optional; set them in a per-cluster or per-context override
+/// file when the talosconfig context is not named after the kubeconfig
+/// cluster.
+///
+/// ```toml
+/// [talos]
+/// command = "~/bin/talosctl"                   # default: talosctl from PATH
+/// talosconfig = "~/clusters/prod/talosconfig" # default: $TALOSCONFIG, then ~/.talos/config
+/// context = "prod"                             # default: the context named after the cluster
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct TalosConfig {
+    /// The `talosctl` binary, when the one on `PATH` is not the one to use.
+    pub command: Option<String>,
+    /// Path to the talosconfig file passed to `talosctl --talosconfig`.
+    pub talosconfig: Option<String>,
+    /// Talosconfig context passed to `talosctl --context`.
+    pub context: Option<String>,
 }
 
 /// Log-view controls (kubelet streams).
@@ -1583,7 +1607,7 @@ pub struct Guardrail {
     /// Resource plurals/kinds this applies to (globs). Empty = any.
     pub resources: Vec<String>,
     /// Actions this applies to: `delete`, `force-delete`, `drain`, `approve`,
-    /// `deny`, `restart`, `rollback`, `shell`, `debug`, `node-debug`,
+    /// `deny`, `restart`, `rollback`, `shell`, `vm-power`, `debug`, `node-debug`,
     /// `transfer`, `edit`, `secret-edit`, `prune` (an Argo CD Application sync
     /// with prune), `pvc-explore` (creating or sweeping a PVC-explore helper
     /// pod), `pvc-upload`, `apply`, or `plugin:<name>`. Empty = any.

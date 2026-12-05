@@ -1924,6 +1924,7 @@ impl App {
         self.forwards_cfg = cfg.forwards;
         self.notify_cfg = cfg.notify;
         self.apply_preview_config(cfg.preview, mode);
+        self.talos.config = cfg.talos;
 
         warnings.extend(self.configure_keys(&cfg.keys));
 
@@ -2581,6 +2582,14 @@ impl App {
                         }
                     }
                     Some("Trigger now") => self.do_trigger_cronjobs(objects),
+                    Some(label)
+                        if kind.as_ref().is_some_and(Self::is_talos_vm_kind)
+                            && talos_vms::PowerOp::from_label(label).is_some() =>
+                    {
+                        if let Some(op) = talos_vms::PowerOp::from_label(label) {
+                            self.request_talos_power(op, objects);
+                        }
+                    }
                     _ => {} // "Cancel" or nothing selected — do nothing.
                 }
             }

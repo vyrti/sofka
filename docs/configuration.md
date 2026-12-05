@@ -533,6 +533,7 @@ Each of these is documented where the feature itself is:
 | `[[guardrails]]`      | enforced rules on destructive actions       | [Safety](safety.md#guardrails)                               |
 | `[logs]`              | tail, buffer, `since`, JSON view and times  | [Log controls](debugging.md#log-controls)                    |
 | `[preview]`           | live preview split pane layout and mode     | [Live preview split pane](#live-preview-split-pane)          |
+| `[talos]`             | talosconfig and context for `:vm`           | [Talos](#talos)                                              |
 | `[notify]`            | bell and desktop notification delivery      | [Notifications](debugging.md#notifications)                  |
 | `[keys]`              | built-in keyboard bindings                  | [Key bindings](keybindings.md)                               |
 | `[debug]`             | pod and node debug images and profiles      | [Debug containers](debugging.md#debug-containers-and-pods)   |
@@ -573,6 +574,32 @@ percent = 45 # preview share of the table area (20..=70)
 
 `[preview]` participates in drop-ins, per-cluster and per-context overrides,
 and `:reload`.
+
+## Talos
+
+The `:vm` view reads Talos Hypervisor virtual machines with `talosctl`. Both
+fields are optional:
+
+```toml
+[talos]
+command = "~/bin/talosctl" # the talosctl to run
+talosconfig = "~/clusters/prod/talosconfig" # passed as --talosconfig
+context = "prod" # passed as --context
+```
+
+- `command` defaults to `talosctl` from `PATH`. The VM console, serial log,
+  power, and VNC need v1.15 or newer; sofka names the binary and its version
+  when it is older. A leading `~` is the home directory.
+- `talosconfig` defaults to what `talosctl` uses itself: `$TALOSCONFIG`, then
+  `~/.talos/config`. A leading `~` is the home directory.
+- `context` defaults to the talosconfig context named after the kubeconfig
+  cluster, which is how `talosctl gen config` and `talosctl kubeconfig` name
+  both. Without one, `talosctl` uses the talosconfig's current context.
+
+Set them in a [per-cluster or per-context override](#per-cluster-and-per-context-overrides)
+when the talosconfig for a cluster lives elsewhere or its context has another
+name. `[talos]` participates in drop-ins and `:reload`; the next read uses the
+new values.
 
 ## Action journal files
 

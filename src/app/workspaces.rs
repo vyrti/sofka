@@ -101,11 +101,28 @@ impl App {
         true
     }
 
+    /// The default `Tab` cycle; a Talos cluster's virtual machines close it.
+    fn default_resources(&self) -> Vec<&'static str> {
+        let mut resources = DEFAULT_RESOURCES.to_vec();
+        if self.talos_cluster() {
+            resources.push(talos_vms::VIEW);
+        }
+        resources
+    }
+
     fn cycle_default_resources(&mut self, forward: bool) -> bool {
-        let len = DEFAULT_RESOURCES.len();
-        let current = DEFAULT_RESOURCES
+        let resources = self.default_resources();
+        let len = resources.len();
+        let talos_vms = self.talos_vms_active();
+        let current = resources
             .iter()
-            .position(|resource| *resource == self.kind_plural)
+            .position(|resource| {
+                if *resource == talos_vms::VIEW {
+                    talos_vms
+                } else {
+                    !talos_vms && *resource == self.kind_plural
+                }
+            })
             .unwrap_or(if forward { len - 1 } else { 0 });
         for offset in 1..=len {
             let index = if forward {
@@ -113,7 +130,13 @@ impl App {
             } else {
                 (current + len - offset) % len
             };
-            let resource = DEFAULT_RESOURCES[index];
+            let resource = resources[index];
+            if resource == talos_vms::VIEW {
+                let back = self.argocd_return.take();
+                self.open_talos_vms();
+                self.argocd_return = back;
+                return true;
+            }
             if self.cluster.resolve(resource).is_some() {
                 // Still browsing where a remote Argo CD jump landed: keep its way back.
                 let back = self.argocd_return.take();

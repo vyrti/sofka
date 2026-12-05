@@ -360,7 +360,10 @@ impl App {
             }
             return;
         }
-        if self.ns_resources_blocks(&key) || self.api_resources_blocks(&key) {
+        if self.ns_resources_blocks(&key)
+            || self.api_resources_blocks(&key)
+            || self.talos_vms_blocks(&key)
+        {
             return;
         }
         // A kind-specific built-in leaves its key to user bindings on other
@@ -448,6 +451,7 @@ impl App {
             (Some(Action::Mark), _) => self.toggle_mark(),
             (Some(Action::MarkRange), _) => self.mark_range(),
             (Some(Action::Open), _) => self.drill(),
+            (Some(Action::Yaml), _) if self.talos_vms_active() => self.show_talos_vm(),
             (Some(Action::Yaml), _) => self.open_detail(),
             (Some(Action::Describe), _) => self.describe(),
             // k9s: `x` shows a secret's data base64-decoded. Elsewhere `x`
@@ -467,7 +471,9 @@ impl App {
             (Some(Action::Edit), _) => self.request_edit(),
             // k9s: `s` = shell on pods, scale on scalable workloads.
             (Some(Action::ShellOrScale), _) => {
-                if self.kind_plural == "pods" {
+                if self.talos_vms_active() {
+                    self.request_talos_console();
+                } else if self.kind_plural == "pods" {
                     self.request_exec();
                 } else if self.kind_plural == "persistentvolumeclaims" {
                     // A PVC can't scale; `s` shells into the volume instead,
@@ -520,6 +526,7 @@ impl App {
                 self.scroll_preview(-preview::PREVIEW_SCROLL_STEP)
             }
             // `f`/Shift-F = port-forward.
+            (Some(Action::PortForward), _) if self.talos_vms_active() => self.request_talos_vnc(),
             (Some(Action::PortForward), _) => self.request_port_forward(),
             (Some(Action::Namespaces), _) => self.open_namespaces(),
             (Some(Action::Contexts), _) => self.open_contexts(),
@@ -572,7 +579,9 @@ impl App {
             // ArgoCD ApplicationSet suspend/resume, CronJob trigger/suspend/resume.
             // On pods, `t` is the file-transfer menu (kubectl cp) instead.
             (Some(Action::ActionMenu), _) => {
-                if self.kind_plural == "pods" {
+                if self.talos_vms_active() {
+                    self.request_talos_power_menu();
+                } else if self.kind_plural == "pods" {
                     self.request_transfer();
                 } else {
                     self.request_flux_menu();
@@ -917,6 +926,13 @@ impl App {
             self.flash_warn("api-resources lists kinds: ⏎ opens one, r refreshes discovery");
             return false;
         }
+        if action.acts_on_row()
+            && self.talos_vms_active()
+            && !matches!(action, PaletteAction::Explain)
+        {
+            self.flash_warn(talos_vms::BLOCKED);
+            return false;
+        }
         if action.acts_on_row() {
             self.focus_workload_row();
         }
@@ -990,6 +1006,7 @@ impl App {
             PaletteAction::Workloads => self.open_workloads(None),
             PaletteAction::NsResources => self.open_ns_resources(None),
             PaletteAction::ApiResources => self.open_api_resources(),
+            PaletteAction::TalosVms => self.open_talos_vms(),
             PaletteAction::Notify => self.toggle_notify(""),
             PaletteAction::Reload => self.reload_config(),
             PaletteAction::Layout => self.open_layout_picker(),
@@ -1312,6 +1329,10 @@ impl App {
         // Skipped for an empty query so they don't pre-empt the resource list.
         if !q.is_empty() {
             for c in PALETTE_COMMANDS {
+                // Talos VMs are only offered where there are Talos nodes.
+                if matches!(c.action, PaletteAction::TalosVms) && !self.talos_cluster() {
+                    continue;
+                }
                 let best = c
                     .names
                     .iter()

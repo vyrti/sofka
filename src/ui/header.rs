@@ -374,7 +374,7 @@ pub(super) fn draw_compact_header(frame: &mut Frame, app: &App, area: Rect) {
         ("● refresh", theme::sky())
     } else if app.resource_refresh_available() {
         ("○ stopped", theme::overlay1())
-    } else if (app.ns_resources_active() || app.api_resources_active())
+    } else if (app.ns_resources_active() || app.api_resources_active() || app.talos_vms_active())
         && app.mode == Mode::Table
         && app.store.synced
     {
@@ -752,6 +752,32 @@ pub(super) fn header_hints(app: &App) -> Vec<Line<'static>> {
                     (Action::Filter, "filter"),
                     (Action::Sort, "sort"),
                     (Action::CopyName, "copy"),
+                ],
+            ),
+        ],
+        crate::app::talos_vms::VIEW if app.talos_vms_active() => vec![
+            hint_line(
+                app,
+                &[
+                    (Action::ShellOrScale, "console"),
+                    (Action::Logs, "serial log"),
+                    (Action::ActionMenu, "power"),
+                ],
+            ),
+            hint_line(
+                app,
+                &[
+                    (Action::Explain, "explain"),
+                    (Action::Describe, "describe"),
+                    (Action::Open, "yaml"),
+                ],
+            ),
+            hint_line(
+                app,
+                &[
+                    (Action::Node, "node"),
+                    (Action::RestartOrRefresh, "refresh"),
+                    (Action::Filter, "filter"),
                 ],
             ),
         ],
@@ -1261,7 +1287,7 @@ pub(super) fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         ("● refresh", theme::sky())
     } else if app.resource_refresh_available() {
         ("○ stopped", theme::overlay1())
-    } else if (app.ns_resources_active() || app.api_resources_active())
+    } else if (app.ns_resources_active() || app.api_resources_active() || app.talos_vms_active())
         && app.mode == Mode::Table
         && app.store.synced
     {

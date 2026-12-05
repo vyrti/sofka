@@ -318,6 +318,12 @@ impl Mode {
 /// command (exec, edit, port-forward), then resume.
 pub enum Suspend {
     Shell(Vec<String>),
+    /// An interactive console that shows nothing until the user types, so
+    /// `banner` is printed first (a Talos VM's serial console).
+    Console {
+        argv: Vec<String>,
+        banner: String,
+    },
     Recovery {
         argv: Vec<String>,
         failure: Box<CommandFailure>,
@@ -352,7 +358,11 @@ pub struct PortForward {
 
 impl PortForward {
     pub fn label(&self) -> String {
-        format!("{} {} -n {}", self.target, self.ports, self.ns)
+        if self.ns.is_empty() {
+            format!("{} {}", self.target, self.ports)
+        } else {
+            format!("{} {} -n {}", self.target, self.ports, self.ns)
+        }
     }
 
     pub fn state(&self) -> crate::k8s::portforward::ForwardState {
@@ -479,6 +489,15 @@ impl Cascade {
 }
 
 enum ConfirmAction {
+    /// Attach to a Talos VM's serial console (`s` on `:vm`).
+    TalosConsole { vm: talos_vms::Vm },
+    /// Serve a Talos VM's VNC console on a local port (`f` on `:vm`).
+    TalosVnc { vm: talos_vms::Vm },
+    /// Start, stop, or reboot Talos VMs (`t` on `:vm`).
+    TalosPower {
+        op: talos_vms::PowerOp,
+        vms: Vec<talos_vms::Vm>,
+    },
     /// One or more `(name, ns)` targets to delete (bulk when marked).
     Delete {
         kind: Kind,
@@ -719,6 +738,11 @@ enum LogSource {
     /// deleted pods and whole namespaces.
     Provider {
         request: crate::providers::LogRequest,
+    },
+    /// A Talos VM's serial log, read with `talosctl logs --kind=vm`.
+    TalosVm {
+        vm: talos_vms::Vm,
+        target: talos_vms::Target,
     },
 }
 
@@ -1024,6 +1048,7 @@ enum PaletteAction {
     Workloads,
     NsResources,
     ApiResources,
+    TalosVms,
     Notify,
     Reload,
     Layout,
@@ -1093,6 +1118,10 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         action: PaletteAction::ApiResources,
         names: api_resources::NAMES,
+    },
+    PaletteCommand {
+        action: PaletteAction::TalosVms,
+        names: talos_vms::NAMES,
     },
     PaletteCommand {
         action: PaletteAction::Pulse,
@@ -2460,6 +2489,8 @@ pub struct App {
     /// Set while the `:workloads` view is open.
     workloads: Option<workloads::WorkloadsView>,
     ns_resources: ns_resources::State,
+    /// Talos detection for this connection and the `:vm` view's settings.
+    talos: talos_vms::State,
     /// The kind of the workloads row the running action started on. Dialogs
     /// and prompts it opens act on this kind, never on whatever row the
     /// cursor sits on by the time they are answered.
@@ -3093,6 +3124,11 @@ pub struct App {
     pub latest_release: Option<crate::update::Release>,
     update_fetcher: UpdateFetcher,
     helm_runner: HelmRunner,
+    /// Runs `talosctl` power requests; a stub in tests.
+    talos_runner: HelmRunner,
+    /// Starts the `talosctl hypervisor vnc` relay behind a VNC forward; a stub
+    /// in tests.
+    talos_vnc_spawner: talos_vms::VncSpawner,
     /// Active column layout for the current view; rebuilt by
     /// [`App::refresh_view_spec`] whenever kind/views/wide change.
     spec: crate::columns::ViewSpec,
@@ -3163,6 +3199,7 @@ impl App {
             faults_only: false,
             workloads: None,
             ns_resources: ns_resources::State::default(),
+            talos: talos_vms::State::default(),
             workload_focus: None,
             workload_skipped: 0,
             confirm_note: String::new(),
@@ -3487,6 +3524,8 @@ impl App {
             latest_release: None,
             update_fetcher: default_update_fetcher,
             helm_runner: std::sync::Arc::new(|argv| Box::pin(actions::run_helm(argv))),
+            talos_runner: std::sync::Arc::new(|argv| Box::pin(talos_vms::run_talosctl(argv))),
+            talos_vnc_spawner: std::sync::Arc::new(talos_vms::spawn_vnc),
             spec: crate::columns::build_spec("", "", None, None, false),
             pinned_columns: None,
             preview: preview::PreviewState::default(),
@@ -3930,6 +3969,7 @@ mod rollout;
 mod rows;
 mod secret_edit;
 mod snapshot;
+pub mod talos_vms;
 mod timeline;
 mod transfer;
 mod update;

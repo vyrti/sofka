@@ -430,7 +430,7 @@ impl App {
             return;
         }
 
-        if self.ns_resources_active() || self.api_resources_active() {
+        if self.ns_resources_active() || self.api_resources_active() || self.talos_vms_active() {
             self.cancel_preview_fetch();
             self.preview.target = None;
             self.preview.fetched_mode = Some(self.preview.mode);

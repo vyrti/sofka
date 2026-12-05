@@ -50,6 +50,7 @@ mod scale;
 mod server_table;
 mod suspend;
 mod synchronized_output;
+mod talos_vms;
 mod terraform;
 mod update;
 mod watch_status;

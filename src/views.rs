@@ -207,6 +207,7 @@ pub const BUILTIN_DRILLS: &[&str] = &[
     "rollouthistory",
     "ns-resources",
     "api-resources",
+    "vm",
 ];
 
 /// The API group that owns a built-in drill plural, or `None` when `plural`
@@ -215,7 +216,7 @@ pub const BUILTIN_DRILLS: &[&str] = &[
 fn builtin_drill_group(plural: &str) -> Option<&'static str> {
     match plural {
         "namespaces" | "nodes" | "services" | "pods" | "helm" | "helmhistory" | "ns-resources"
-        | "api-resources" => Some(""),
+        | "api-resources" | "vm" => Some(""),
         "deployments" | "statefulsets" | "daemonsets" | "replicasets" | "rollouthistory" => {
             Some("apps")
         }
@@ -295,6 +296,8 @@ fn unknown_placeholders(template: &str) -> Vec<String> {
 /// would hand Karpenter's pointer to any other group's `nodeclaims`.
 const NODE_REFS: &[(&str, &str)] = &[
     ("v1/pods", "/spec/nodeName"),
+    // The `:vm` view: the Kubernetes node a Talos VM runs on.
+    ("v1/vm", "/node"),
     // Karpenter writes the node's name onto the claim once it registers.
     ("karpenter.sh/nodeclaims", "/status/nodeName"),
 ];
@@ -2375,6 +2378,19 @@ mod tests {
         assert!(ignored("api-resources"));
         assert!(ignored("v1/api-resources"));
         assert!(!ignored("example.com/api-resources"));
+    }
+
+    #[test]
+    fn talos_vm_drill_is_builtin_only_for_the_synthetic_view() {
+        let ignored = |key: &str| {
+            let (_, warnings) = compile_toml(&format!(
+                "[views.\"{key}\"]\ndrill = {{ kind = \"secrets\" }}\n"
+            ));
+            warnings.iter().any(|w| w.contains("drill is ignored"))
+        };
+        assert!(ignored("vm"));
+        assert!(ignored("v1/vm"));
+        assert!(!ignored("example.com/vm"));
     }
 
     #[test]

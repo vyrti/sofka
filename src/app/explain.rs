@@ -108,6 +108,10 @@ impl App {
     /// Evidence (owned pods, recent events) is gathered off-thread and arrives
     /// as [`Msg::Explain`]; [`crate::explain`] turns it into ranked findings.
     pub(super) fn open_explain(&mut self) {
+        if self.talos_vms_active() {
+            self.open_talos_vm_explain();
+            return;
+        }
         if self.kind.is_none() {
             self.flash_warn("select a resource first");
             return;

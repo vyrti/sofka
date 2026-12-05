@@ -57,6 +57,7 @@ impl App {
             (_, api_resources::VIEW) if self.api_resources_active() => {
                 self.drill_into_api_resource(&obj)
             }
+            (_, talos_vms::VIEW) if self.talos_vms_active() => self.show_talos_vm(),
             ("batch", "cronjobs") => self.drill_into_cronjob_jobs(&obj),
             // enter on a CRD lists its custom resources, not its YAML.
             ("apiextensions.k8s.io", "customresourcedefinitions") => self.drill_into_crd(&obj),

@@ -167,6 +167,23 @@ pub enum Msg {
         claim: StatusClaim,
         update: crate::app::ns_resources::Update,
     },
+    /// Whether the connection's nodes run Talos, for the `:vm` view.
+    TalosProbe {
+        epoch: u64,
+        result: Result<bool, String>,
+    },
+    /// A `:vm` power request answered, with the message to show.
+    TalosPower {
+        epoch: u64,
+        claim: StatusClaim,
+        result: Result<String, String>,
+    },
+    /// One read of the `:vm` view's Talos virtual machines.
+    TalosVms {
+        generation: u64,
+        claim: StatusClaim,
+        snapshot: Box<crate::app::talos_vms::Snapshot>,
+    },
     /// Fresh API discovery triggered from `:api-resources` (`r`).
     ApiResourcesRefreshed {
         epoch: u64,
