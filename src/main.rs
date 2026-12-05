@@ -556,6 +556,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
         Some(err) => app.start_disconnected(err, launch_namespace),
         None if context_picker => app.start_context_picker(launch_namespace),
         None => {
+            app.start_talos_probe();
             app.switch_kind(&resource);
             app.start_autostart_forwards();
         }

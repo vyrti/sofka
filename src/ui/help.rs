@@ -251,6 +251,10 @@ pub(crate) fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String
         "discovered API resources, CRDs, and aliases; ⏎ opens one · r refreshes discovery",
     ));
     lines.push(bind(
+        ":vm · :vms",
+        "Talos clusters: Hypervisor VMs read with talosctl; ⏎ shows one · r reads again",
+    ));
+    lines.push(bind(
         ":xray · :diff [@ctx [ns]]",
         "hierarchical tree · live-vs-last-applied diff, 2 marked rows, or cross-context diff",
     ));

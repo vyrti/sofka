@@ -204,6 +204,13 @@ impl App {
             ));
             return;
         }
+        if self.talos_vms_active() && plugin.target.as_deref() != Some("context") {
+            self.flash_warn(&format!(
+                "plugin '{}' acts on Kubernetes objects; vm rows are Talos VMs",
+                plugin.name
+            ));
+            return;
+        }
         if let Err(e) = crate::plugins::available(&plugin) {
             self.flash_warn(&e);
             return;

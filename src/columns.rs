@@ -415,6 +415,18 @@ const API_RESOURCE_COLUMNS: &[Column] = &[
     wide_column("SCALABLE", col_api_resource_scalable),
 ];
 
+/// The `:vm` view: Talos Hypervisor virtual machines, read through `talosctl`.
+const TALOS_VM_COLUMNS: &[Column] = &[
+    column("NAME", col_name),
+    column("NODE", col_talos_vm_node),
+    status_column("STATUS", col_talos_vm_status),
+    column("CPU", col_talos_vm_cpu),
+    column("MEMORY", col_talos_vm_memory),
+    column("ADDRESSES", col_talos_vm_addresses),
+    column("ERROR", col_talos_vm_error),
+    column("AGE", col_age),
+];
+
 /// One row per release, at its latest revision — like `helm list`. Backed by
 /// the release storage `Secret`s (see `crate::helm`), not a real discovered
 /// resource kind.
@@ -505,6 +517,7 @@ fn columns_for(group: &str, plural: &str) -> &'static [Column] {
         ("", "workloads") => WORKLOAD_COLUMNS,
         ("", "ns-resources") => NS_RESOURCE_COLUMNS,
         ("", "api-resources") => API_RESOURCE_COLUMNS,
+        ("", crate::app::talos_vms::VIEW) => TALOS_VM_COLUMNS,
         ("", "helmhistory") => HELM_HISTORY_COLUMNS,
         ("apps", crate::rollout::VIEW) => ROLLOUT_HISTORY_COLUMNS,
         _ => DEFAULT_COLUMNS,
@@ -1677,6 +1690,30 @@ fn col_api_resource_scope<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
 
 fn col_api_resource_kind<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     ns_resource_field(ctx, "kind")
+}
+
+fn col_talos_vm_node<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
+    ns_resource_field(ctx, "node")
+}
+
+fn col_talos_vm_status<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
+    ns_resource_field(ctx, "status")
+}
+
+fn col_talos_vm_cpu<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
+    ns_resource_field(ctx, "cpu")
+}
+
+fn col_talos_vm_memory<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
+    ns_resource_field(ctx, "memory")
+}
+
+fn col_talos_vm_addresses<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
+    ns_resource_field(ctx, "addresses")
+}
+
+fn col_talos_vm_error<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
+    ns_resource_field(ctx, "error")
 }
 
 fn col_api_resource_scalable<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {

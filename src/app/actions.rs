@@ -1924,6 +1924,7 @@ impl App {
         self.forwards_cfg = cfg.forwards;
         self.notify_cfg = cfg.notify;
         self.apply_preview_config(cfg.preview, mode);
+        self.talos.config = cfg.talos;
 
         warnings.extend(self.configure_keys(&cfg.keys));
 

@@ -365,7 +365,8 @@ include those conditions. Row filters can search the route paths.
   plain label map.
 - **Resource cycling** (`Tab` / `Shift-Tab`) - browse pods → services →
   deployments → statefulsets → daemonsets → secrets → configmaps → ingresses →
-  PVCs, wrapping in either direction without configuration. Keeps the current
+  PVCs (then `:vm` on a Talos cluster), wrapping in either direction without
+  configuration. Keeps the current
   namespace (including all namespaces), skips kinds absent from API discovery,
   and follows the active workspace's views when one is open. `[` / `]` remain
   view history.
@@ -380,7 +381,7 @@ include those conditions. Row filters can search the route paths.
   toggle preference.
 - **Command palette** (`:`) - fuzzy search over the full resource catalog, your
   saved bookmarks and workspaces, and the built-in commands (`ctx`, `helm`,
-  `workloads`, `ns-resources`, `api-resources`, `pulse`, `xray`, `explain`,
+  `workloads`, `ns-resources`, `api-resources`, `vm`, `pulse`, `xray`, `explain`,
   `timeline`, `rollout-history`, `rollout-pause`, `rollout-resume`, `taint`,
   `label`, `annotate`, `gitops`, `argocd`, `adjacent`, `users`,
   `groups`, `policy`, `can-i`, `journal`, `debug`, `debug-clean`, `bundle`,
@@ -662,6 +663,24 @@ include those conditions. Row filters can search the route paths.
   until the new ones are in. Filter, sort, and view history work as in any
   table; keys, commands, and plugins that act on objects are disabled on these
   rows, while `target = "context"` plugins still run.
+- **Talos VMs** (`:vm`, `:vms`) - virtual machines from the Talos Hypervisor
+  (Talos v1.15+, declared with `VirtualMachineConfig`) on every Talos node, with
+  NAME, NODE, STATUS, CPU, MEMORY, ADDRESSES, ERROR, and AGE columns. Only on a
+  cluster whose nodes run Talos: sofka checks each node's OS image when it
+  connects, and elsewhere `:vm` is not suggested and says why it can't open.
+  Talos keeps VMs in its own API, so the view is a snapshot read with
+  `talosctl get` (`virtualmachinestatuses`, `virtualmachinespecs`) against the
+  Talos nodes' addresses, not a watch; `talosctl` must be on `PATH`. sofka uses
+  the `[talos]` talosconfig and context from the
+  [configuration](configuration.md#talos), else the talosconfig context named
+  after the kubeconfig cluster, else the talosconfig's current context. Each
+  node must report the Kubernetes node name it was asked as, so a talosconfig
+  for another cluster shows a warning, not that cluster's VMs. STATUS is
+  `Error` or `Pending` while Talos reports a problem or is converging, else the
+  power state (`Running`, `Stopped`). `⏎` or `y` shows the VM's Talos spec and
+  status as YAML with cloud-init documents redacted; `r` reads again and keeps
+  the previous rows on screen until the new read is in. Keys, commands, and
+  plugins that act on Kubernetes objects are disabled on these rows.
 - **Pulse dashboard** (`:pulse`) - cluster-health tiles, refreshed every 5s.
 - **Xray tree** (`:xray`) - a hierarchical view from the current kind down
   through owner references to pods and containers.

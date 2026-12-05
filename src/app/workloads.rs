@@ -116,6 +116,8 @@ impl App {
             key(obj)
         } else if self.api_resources_active() {
             api_resources::key(obj)
+        } else if self.talos_vms_active() {
+            talos_vms::key(obj)
         } else {
             row_key(obj)
         }

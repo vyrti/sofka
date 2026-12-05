@@ -360,7 +360,10 @@ impl App {
             }
             return;
         }
-        if self.ns_resources_blocks(&key) || self.api_resources_blocks(&key) {
+        if self.ns_resources_blocks(&key)
+            || self.api_resources_blocks(&key)
+            || self.talos_vms_blocks(&key)
+        {
             return;
         }
         // A kind-specific built-in leaves its key to user bindings on other
@@ -448,6 +451,7 @@ impl App {
             (Some(Action::Mark), _) => self.toggle_mark(),
             (Some(Action::MarkRange), _) => self.mark_range(),
             (Some(Action::Open), _) => self.drill(),
+            (Some(Action::Yaml), _) if self.talos_vms_active() => self.show_talos_vm(),
             (Some(Action::Yaml), _) => self.open_detail(),
             (Some(Action::Describe), _) => self.describe(),
             // k9s: `x` shows a secret's data base64-decoded. Elsewhere `x`
@@ -917,6 +921,10 @@ impl App {
             self.flash_warn("api-resources lists kinds: ⏎ opens one, r refreshes discovery");
             return false;
         }
+        if action.acts_on_row() && self.talos_vms_active() {
+            self.flash_warn(talos_vms::BLOCKED);
+            return false;
+        }
         if action.acts_on_row() {
             self.focus_workload_row();
         }
@@ -990,6 +998,7 @@ impl App {
             PaletteAction::Workloads => self.open_workloads(None),
             PaletteAction::NsResources => self.open_ns_resources(None),
             PaletteAction::ApiResources => self.open_api_resources(),
+            PaletteAction::TalosVms => self.open_talos_vms(),
             PaletteAction::Notify => self.toggle_notify(""),
             PaletteAction::Reload => self.reload_config(),
             PaletteAction::Layout => self.open_layout_picker(),
@@ -1312,6 +1321,10 @@ impl App {
         // Skipped for an empty query so they don't pre-empt the resource list.
         if !q.is_empty() {
             for c in PALETTE_COMMANDS {
+                // Talos VMs are only offered where there are Talos nodes.
+                if matches!(c.action, PaletteAction::TalosVms) && !self.talos_cluster() {
+                    continue;
+                }
                 let best = c
                     .names
                     .iter()

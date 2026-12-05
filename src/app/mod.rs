@@ -1024,6 +1024,7 @@ enum PaletteAction {
     Workloads,
     NsResources,
     ApiResources,
+    TalosVms,
     Notify,
     Reload,
     Layout,
@@ -1093,6 +1094,10 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         action: PaletteAction::ApiResources,
         names: api_resources::NAMES,
+    },
+    PaletteCommand {
+        action: PaletteAction::TalosVms,
+        names: talos_vms::NAMES,
     },
     PaletteCommand {
         action: PaletteAction::Pulse,
@@ -2460,6 +2465,8 @@ pub struct App {
     /// Set while the `:workloads` view is open.
     workloads: Option<workloads::WorkloadsView>,
     ns_resources: ns_resources::State,
+    /// Talos detection for this connection and the `:vm` view's settings.
+    talos: talos_vms::State,
     /// The kind of the workloads row the running action started on. Dialogs
     /// and prompts it opens act on this kind, never on whatever row the
     /// cursor sits on by the time they are answered.
@@ -3163,6 +3170,7 @@ impl App {
             faults_only: false,
             workloads: None,
             ns_resources: ns_resources::State::default(),
+            talos: talos_vms::State::default(),
             workload_focus: None,
             workload_skipped: 0,
             confirm_note: String::new(),
@@ -3930,6 +3938,7 @@ mod rollout;
 mod rows;
 mod secret_edit;
 mod snapshot;
+pub mod talos_vms;
 mod timeline;
 mod transfer;
 mod update;

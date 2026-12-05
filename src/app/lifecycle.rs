@@ -162,6 +162,9 @@ impl App {
             None if api_resources::NAMES.contains(&input.trim().to_lowercase().as_str()) => {
                 self.open_api_resources();
             }
+            None if talos_vms::NAMES.contains(&input.trim().to_lowercase().as_str()) => {
+                self.open_talos_vms();
+            }
             None => {
                 let retry = rediscovery::Retry::Kind {
                     input: input.to_string(),
@@ -382,6 +385,19 @@ impl App {
             );
             self.flash_err = false;
             self.start_watch();
+            return;
+        }
+        if talos_vms::is_view(&entry.kind_group, &entry.kind_plural, &entry.kind_name) {
+            self.namespace = entry.namespace;
+            self.set_talos_vms_root();
+            self.filter = entry.filter;
+            self.start_watch();
+            self.flash = format!(
+                "history {}/{}: Talos VMs",
+                self.history_pos + 1,
+                self.history.len()
+            );
+            self.flash_err = false;
             return;
         }
         if entry.synthetic_api_resources {
@@ -626,6 +642,8 @@ impl App {
             self.start_ns_resources();
         } else if self.api_resources_active() {
             self.start_api_resources();
+        } else if self.talos_vms_active() {
+            self.start_talos_vms();
         } else {
             self.start_namespace_watches(&kind, watch_labels, watch_fields);
         }
@@ -1371,6 +1389,14 @@ impl App {
                 claim,
                 update,
             } if generation == self.generation => self.receive_ns_resources(claim, update),
+            Msg::TalosProbe { epoch, result } if epoch == self.context_epoch => {
+                self.receive_talos_probe(result);
+            }
+            Msg::TalosVms {
+                generation,
+                claim,
+                snapshot,
+            } if generation == self.generation => self.receive_talos_vms(claim, *snapshot),
             Msg::ApiResourcesRefreshed {
                 epoch,
                 generation,

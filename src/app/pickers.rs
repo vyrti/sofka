@@ -1027,6 +1027,9 @@ impl App {
         let _ = self.pf_client.send(self.cluster.client.clone());
 
         let applied = self.apply_config(resolved, ConfigApplyMode::ContextSwitch);
+        // Before the view lands, so a `:vm` destination waits for this
+        // cluster's answer instead of reading the previous one's.
+        self.start_talos_probe();
 
         self.stack.clear();
         // View history references the old cluster's kinds and namespaces.
