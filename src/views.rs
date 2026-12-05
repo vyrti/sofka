@@ -296,6 +296,8 @@ fn unknown_placeholders(template: &str) -> Vec<String> {
 /// would hand Karpenter's pointer to any other group's `nodeclaims`.
 const NODE_REFS: &[(&str, &str)] = &[
     ("v1/pods", "/spec/nodeName"),
+    // The `:vm` view: the Kubernetes node a Talos VM runs on.
+    ("v1/vm", "/node"),
     // Karpenter writes the node's name onto the claim once it registers.
     ("karpenter.sh/nodeclaims", "/status/nodeName"),
 ];

@@ -1604,7 +1604,7 @@ pub struct Guardrail {
     /// Resource plurals/kinds this applies to (globs). Empty = any.
     pub resources: Vec<String>,
     /// Actions this applies to: `delete`, `force-delete`, `drain`, `approve`,
-    /// `deny`, `restart`, `rollback`, `shell`, `debug`, `node-debug`,
+    /// `deny`, `restart`, `rollback`, `shell`, `vm-power`, `debug`, `node-debug`,
     /// `transfer`, `edit`, `secret-edit`, `prune` (an Argo CD Application sync
     /// with prune), `pvc-explore` (creating or sweeping a PVC-explore helper
     /// pod), `pvc-upload`, `apply`, or `plugin:<name>`. Empty = any.

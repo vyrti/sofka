@@ -172,6 +172,12 @@ pub enum Msg {
         epoch: u64,
         result: Result<bool, String>,
     },
+    /// A `:vm` power request answered, with the message to show.
+    TalosPower {
+        epoch: u64,
+        claim: StatusClaim,
+        result: Result<String, String>,
+    },
     /// One read of the `:vm` view's Talos virtual machines.
     TalosVms {
         generation: u64,

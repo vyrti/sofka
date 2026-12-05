@@ -1238,9 +1238,10 @@ async fn take_suspend(
     #[cfg(not(unix))]
     let _ = teardown;
     while let Some(command) = app.pending.take() {
-        let (argv, recovery) = match command {
-            app::Suspend::Shell(argv) => (argv, None),
-            app::Suspend::Recovery { argv, failure } => (argv, Some(failure)),
+        let (argv, recovery, banner) = match command {
+            app::Suspend::Shell(argv) => (argv, None, None),
+            app::Suspend::Console { argv, banner } => (argv, None, Some(banner)),
+            app::Suspend::Recovery { argv, failure } => (argv, Some(failure), None),
             app::Suspend::Authenticate { context, switch } => {
                 terminal::authenticate(terminal, app, context, switch, captured, termination).await;
                 if termination.requested() {
@@ -1280,7 +1281,19 @@ async fn take_suspend(
             }
         };
         let target = app.shell_target.take();
-        let result = terminal::suspend_and_run(terminal, &argv, captured, termination).await;
+        let result = match banner {
+            Some(banner) => {
+                terminal::suspend_and_run_with_banner(
+                    terminal,
+                    &argv,
+                    &banner,
+                    captured,
+                    termination,
+                )
+                .await
+            }
+            None => terminal::suspend_and_run(terminal, &argv, captured, termination).await,
+        };
         if termination.requested() {
             app.should_quit = true;
             return;

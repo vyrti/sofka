@@ -679,8 +679,22 @@ include those conditions. Row filters can search the route paths.
   `Error` or `Pending` while Talos reports a problem or is converging, else the
   power state (`Running`, `Stopped`). `⏎` or `y` shows the VM's Talos spec and
   status as YAML with cloud-init documents redacted; `r` reads again and keeps
-  the previous rows on screen until the new read is in. Keys, commands, and
-  plugins that act on Kubernetes objects are disabled on these rows.
+  the previous rows on screen until the new read is in. Row keys work like
+  they do on pods where Talos has an equivalent: `s` attaches to the VM's
+  serial console (a line says to press Enter for a prompt; `Ctrl-]` detaches
+  and returns to sofka), `l` follows the serial log in the log view, `t` opens
+  a menu to start, stop, force stop, reboot, or force reboot the selected or
+  marked VMs, `X` explains why a VM is not running as wanted (Talos errors,
+  power overrides, guest addresses, disks, the cloud-init seed, the libvirt
+  domain), `d` describes it, and `o` opens its node. Power changes last until
+  the node reboots and never touch the machine config; everything but Start
+  asks first. The console and power actions are refused in read-only mode
+  and pass guardrails: the console the `shell` rule, power the `vm-power`
+  rule, both matched against `vm`. They and the serial log need talosctl
+  v1.15 or newer and Talos `os:admin` access. Delete and edit say where VMs
+  are declared instead: their `VirtualMachineConfig` in the machine config.
+  Other keys, commands, and plugins that act on Kubernetes objects are
+  disabled on these rows.
 - **Pulse dashboard** (`:pulse`) - cluster-health tiles, refreshed every 5s.
 - **Xray tree** (`:xray`) - a hierarchical view from the current kind down
   through owner references to pods and containers.

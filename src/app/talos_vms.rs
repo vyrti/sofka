@@ -10,6 +10,17 @@
 //!
 //! The view, its palette entry, and its `Tab` slot exist only on a cluster
 //! whose nodes run Talos, which [`probe`] checks once per connection.
+//!
+//! Row keys work like they do on pods where Talos has an equivalent: `s`
+//! attaches to the serial console, `l` streams the serial log, `t` starts,
+//! stops, or reboots, `X` explains, `d` describes, and `o` opens the node.
+//! Those live in [`actions`]; the describe and explain text in [`report`].
+
+mod actions;
+mod report;
+
+pub(crate) use actions::run_talosctl;
+pub use actions::{MENU_ITEMS, PowerOp, Vm};
 
 use super::*;
 use k8s_openapi::api::core::v1::Node;
@@ -46,6 +57,10 @@ const SHOWN_WARNINGS: usize = 2;
 const STATUSES: &str = "virtualmachinestatuses";
 const SPECS: &str = "virtualmachinespecs";
 const NODENAMES: &str = "nodenames";
+const DISKS: &str = "virtualmachinediskstatuses";
+const DOMAINS: &str = "virtualmachinedomainstatuses";
+const OVERRIDES: &str = "virtualmachinepoweroverrides";
+const CLOUD_INITS: &str = "cloudinitstatuses";
 
 /// Keys that keep working on the view's rows. Everything else would act on
 /// a virtual machine as if it were a Kubernetes object.
@@ -65,6 +80,16 @@ const ALLOWED: &[Action] = &[
     Action::Exit,
     Action::Open,
     Action::Yaml,
+    Action::Describe,
+    Action::Explain,
+    Action::Logs,
+    Action::ShellOrScale,
+    Action::ActionMenu,
+    Action::Node,
+    Action::Mark,
+    Action::MarkRange,
+    Action::RangeUp,
+    Action::RangeDown,
     Action::Sort,
     Action::SortAge,
     Action::InvertSort,
@@ -83,7 +108,11 @@ const ALLOWED: &[Action] = &[
     Action::Help,
 ];
 
-pub(super) const BLOCKED: &str = "vm lists Talos virtual machines: ⏎ shows one, r reads again";
+pub(super) const BLOCKED: &str =
+    "on a Talos VM: s console · l serial log · t power · X explain · d describe · y yaml · o node";
+
+/// Why delete and edit are refused: the machine config owns every VM.
+const DECLARED: &str = "Talos VMs are declared in the machine config: change or remove their VirtualMachineConfig with talosctl";
 
 /// Whether the connected cluster runs Talos.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -106,6 +135,10 @@ pub(super) struct State {
     /// `:vm` asked for while the probe was out, at this generation. It opens
     /// when the probe answers, unless another view opened first.
     pending_open: Option<u64>,
+    /// Where the last read pointed `talosctl`; row actions reuse it.
+    pub(super) target: Option<Target>,
+    /// A power action's result, shown ahead of the next read's summary.
+    pub(super) note: Option<String>,
 }
 
 /// One read of the view: its rows, how many Talos nodes it asked, and what
@@ -115,6 +148,8 @@ pub struct Snapshot {
     pub rows: Vec<DynamicObject>,
     pub nodes: usize,
     pub warnings: Vec<String>,
+    /// Where `talosctl` was pointed, for the row actions that follow.
+    pub(crate) target: Target,
 }
 
 /// A Kubernetes node that runs Talos, and the address its API answers on.
@@ -332,23 +367,26 @@ async fn resolve_target(config: crate::config::TalosConfig, cluster: String) -> 
     }
 }
 
-/// The `talosctl get` command line. Values go after `=` so none can be read
-/// as a flag of its own.
-pub(crate) fn argv(target: &Target, nodes: &[TalosNode], resource: &str) -> Vec<OsString> {
-    let mut argv: Vec<OsString> = vec!["talosctl".into()];
+/// `talosctl` pointed at `target` and `addresses`. Values go after `=` so
+/// none can be read as a flag of its own.
+pub(crate) fn base_argv(target: &Target, addresses: &[IpAddr]) -> Vec<String> {
+    let mut argv = vec!["talosctl".to_string()];
     if let Some(path) = &target.talosconfig {
-        let mut flag = OsString::from("--talosconfig=");
-        flag.push(path);
-        argv.push(flag);
+        argv.push(format!("--talosconfig={}", path.to_string_lossy()));
     }
     if let Some(context) = &target.context {
-        argv.push(format!("--context={context}").into());
+        argv.push(format!("--context={context}"));
     }
-    let addresses: Vec<String> = nodes.iter().map(|n| n.address.to_string()).collect();
-    argv.push(format!("--nodes={}", addresses.join(",")).into());
-    argv.push("get".into());
-    argv.push(resource.into());
-    argv.push("--output=json".into());
+    let addresses: Vec<String> = addresses.iter().map(IpAddr::to_string).collect();
+    argv.push(format!("--nodes={}", addresses.join(",")));
+    argv
+}
+
+/// The `talosctl get` command line for one resource type on every node.
+pub(crate) fn argv(target: &Target, nodes: &[TalosNode], resource: &str) -> Vec<String> {
+    let addresses: Vec<IpAddr> = nodes.iter().map(|n| n.address).collect();
+    let mut argv = base_argv(target, &addresses);
+    argv.extend(["get".into(), resource.into(), "--output=json".into()]);
     argv
 }
 
@@ -389,7 +427,7 @@ fn parse_records(stdout: &[u8]) -> (Vec<Value>, Option<String>) {
     (records, None)
 }
 
-async fn talosctl(argv: Vec<OsString>) -> Output {
+async fn talosctl(argv: Vec<String>) -> Output {
     let failure = |message: String| Output {
         failure: Some(message),
         ..Output::default()
@@ -510,16 +548,23 @@ fn created(record: Option<&Value>) -> Option<Time> {
         .map(Time)
 }
 
-/// The table row for one machine on `node`, from its status and spec
-/// resources (either may be missing while Talos converges).
-pub(crate) fn row(
-    node: &TalosNode,
-    id: &str,
-    status: Option<&Value>,
-    spec: Option<&Value>,
-) -> DynamicObject {
-    let status_spec = status.map(|s| &s["spec"]);
-    let spec_spec = spec.map(|s| redacted_spec(&s["spec"]));
+/// One machine's resources, as far as they have been read. Status and spec
+/// may each be missing while Talos converges; the rest are evidence.
+#[derive(Default)]
+pub(crate) struct Machine<'a> {
+    pub status: Option<&'a Value>,
+    pub spec: Option<&'a Value>,
+    pub disks: Vec<&'a Value>,
+    pub domain: Option<&'a Value>,
+    pub power_override: Option<&'a Value>,
+    pub cloud_init: Option<&'a Value>,
+}
+
+/// The table row for one machine on `node`.
+pub(crate) fn row(node: &TalosNode, id: &str, machine: &Machine) -> DynamicObject {
+    let spec_of = |record: Option<&Value>| record.map(|r| r["spec"].clone()).unwrap_or(Value::Null);
+    let status_spec = machine.status.map(|s| &s["spec"]);
+    let spec_spec = machine.spec.map(|s| redacted_spec(&s["spec"]));
     let cpu = spec_spec
         .as_ref()
         .and_then(|s| s["cpu"]["count"].as_u64())
@@ -541,11 +586,12 @@ pub(crate) fn row(
         .and_then(|s| s["error"].as_str())
         .unwrap_or("")
         .to_string();
+    let disks: Vec<Value> = machine.disks.iter().map(|d| d["spec"].clone()).collect();
     DynamicObject {
         types: None,
         metadata: ObjectMeta {
             name: Some(id.to_string()),
-            creation_timestamp: created(spec).or_else(|| created(status)),
+            creation_timestamp: created(machine.spec).or_else(|| created(machine.status)),
             ..Default::default()
         },
         data: json!({
@@ -559,29 +605,46 @@ pub(crate) fn row(
             "talos": {
                 "spec": spec_spec,
                 "status": status_spec,
+                "disks": disks,
+                "domain": spec_of(machine.domain),
+                "powerOverride": spec_of(machine.power_override),
+                "cloudInit": spec_of(machine.cloud_init),
             },
         }),
     }
 }
 
-/// One machine's resources, as far as they have been read.
+/// Everything one read returned, by resource type.
 #[derive(Default)]
-struct Machine<'a> {
-    status: Option<&'a Value>,
-    spec: Option<&'a Value>,
+pub(crate) struct Reads<'a> {
+    pub statuses: &'a [Value],
+    pub specs: &'a [Value],
+    pub names: &'a [Value],
+    pub disks: &'a [Value],
+    pub domains: &'a [Value],
+    pub overrides: &'a [Value],
+    pub cloud_inits: &'a [Value],
 }
 
-/// Join the three reads into rows. A node whose `nodename` is not the
-/// Kubernetes node it was asked as belongs to another cluster (or answered
-/// for nobody), so its machines are left out.
-pub(crate) fn assemble(
-    nodes: &[TalosNode],
-    statuses: &[Value],
-    specs: &[Value],
-    names: &[Value],
-) -> (Vec<DynamicObject>, Vec<String>) {
+/// The node and machine a record belongs to: its ID, or for per-disk and
+/// per-seed records the machine they name.
+fn owner(record: &Value, by_spec: bool) -> Option<(&str, &str)> {
+    let node = record["node"].as_str()?;
+    let id = if by_spec {
+        record["spec"]["virtualMachine"].as_str()?
+    } else {
+        record["metadata"]["id"].as_str()?
+    };
+    Some((node, id))
+}
+
+/// Join the reads into rows. A node whose `nodename` is not the Kubernetes
+/// node it was asked as belongs to another cluster (or answered for nobody),
+/// so its machines are left out.
+pub(crate) fn assemble(nodes: &[TalosNode], reads: &Reads) -> (Vec<DynamicObject>, Vec<String>) {
     let mut warnings = Vec::new();
-    let reported: HashMap<&str, &str> = names
+    let reported: HashMap<&str, &str> = reads
+        .names
         .iter()
         .filter_map(|r| Some((r["node"].as_str()?, r["spec"]["nodename"].as_str()?)))
         .collect();
@@ -602,14 +665,13 @@ pub(crate) fn assemble(
     let mut machines: std::collections::BTreeMap<(String, String), Machine> =
         std::collections::BTreeMap::new();
     let mut unverified = 0usize;
-    for (record, is_status) in statuses
+    for (record, is_status) in reads
+        .statuses
         .iter()
         .map(|r| (r, true))
-        .chain(specs.iter().map(|r| (r, false)))
+        .chain(reads.specs.iter().map(|r| (r, false)))
     {
-        let (Some(address), Some(id)) =
-            (record["node"].as_str(), record["metadata"]["id"].as_str())
-        else {
+        let Some((address, id)) = owner(record, false) else {
             continue;
         };
         if !verified.contains_key(address) {
@@ -625,6 +687,31 @@ pub(crate) fn assemble(
             entry.spec = Some(record);
         }
     }
+    // Evidence attaches only to machines a status or spec already named.
+    for record in reads.disks {
+        if let Some((address, id)) = owner(record, true)
+            && let Some(machine) = machines.get_mut(&(address.to_string(), id.to_string()))
+        {
+            machine.disks.push(record);
+        }
+    }
+    for (records, by_spec, slot) in [
+        (reads.domains, false, 0),
+        (reads.overrides, false, 1),
+        (reads.cloud_inits, true, 2),
+    ] {
+        for record in records {
+            if let Some((address, id)) = owner(record, by_spec)
+                && let Some(machine) = machines.get_mut(&(address.to_string(), id.to_string()))
+            {
+                match slot {
+                    0 => machine.domain = Some(record),
+                    1 => machine.power_override = Some(record),
+                    _ => machine.cloud_init = Some(record),
+                }
+            }
+        }
+    }
     if unverified > 0 && warnings.is_empty() {
         warnings.push(format!(
             "{unverified} resource{} from nodes that did not confirm their name",
@@ -633,7 +720,7 @@ pub(crate) fn assemble(
     }
     let rows = machines
         .iter()
-        .map(|((address, id), machine)| row(verified[address], id, machine.status, machine.spec))
+        .map(|((address, id), machine)| row(verified[address], id, machine))
         .collect();
     (rows, warnings)
 }
@@ -665,12 +752,26 @@ async fn read(client: Client, config: crate::config::TalosConfig, cluster: Strin
         return snapshot;
     }
     let target = resolve_target(config, cluster).await;
-    let (statuses, specs, names) = tokio::join!(
-        talosctl(argv(&target, &nodes, STATUSES)),
-        talosctl(argv(&target, &nodes, SPECS)),
-        talosctl(argv(&target, &nodes, NODENAMES)),
+    let get = |resource| talosctl(argv(&target, &nodes, resource));
+    let (statuses, specs, names, disks, domains, overrides, cloud_inits) = tokio::join!(
+        get(STATUSES),
+        get(SPECS),
+        get(NODENAMES),
+        get(DISKS),
+        get(DOMAINS),
+        get(OVERRIDES),
+        get(CLOUD_INITS),
     );
-    for output in [&statuses, &specs, &names] {
+    let outputs = [
+        &statuses,
+        &specs,
+        &names,
+        &disks,
+        &domains,
+        &overrides,
+        &cloud_inits,
+    ];
+    for output in outputs {
         if let Some(failure) = &output.failure
             && !snapshot.warnings.contains(failure)
         {
@@ -682,9 +783,21 @@ async fn read(client: Client, config: crate::config::TalosConfig, cluster: Strin
             snapshot.warnings.push(line.clone());
         }
     }
-    let (rows, warnings) = assemble(&nodes, &statuses.records, &specs.records, &names.records);
+    let (rows, warnings) = assemble(
+        &nodes,
+        &Reads {
+            statuses: &statuses.records,
+            specs: &specs.records,
+            names: &names.records,
+            disks: &disks.records,
+            domains: &domains.records,
+            overrides: &overrides.records,
+            cloud_inits: &cloud_inits.records,
+        },
+    );
     snapshot.rows = rows;
     snapshot.warnings.extend(warnings);
+    snapshot.target = target;
     snapshot
 }
 
@@ -731,6 +844,8 @@ impl App {
         }
         self.talos.detection = Detection::Unknown;
         self.talos.pending_open = None;
+        self.talos.target = None;
+        self.talos.note = None;
         if !self.cluster.connected {
             return;
         }
@@ -827,7 +942,11 @@ impl App {
     }
 
     pub(super) fn receive_talos_vms(&mut self, claim: StatusClaim, snapshot: Snapshot) {
-        let (message, warn) = summary(&snapshot);
+        let (mut message, warn) = summary(&snapshot);
+        if let Some(note) = self.talos.note.take() {
+            message = format!("{note} · {message}");
+        }
+        self.talos.target = Some(snapshot.target);
         if self.store.begin_reset() {
             self.clear_rows_cache();
         }
@@ -848,40 +967,14 @@ impl App {
             return false;
         }
         if !self.try_bookmark_key(key.event()) && !self.try_workspace_key(key.event()) {
-            self.flash_warn(BLOCKED);
+            match key.action {
+                Some(Action::Delete | Action::ForceDelete | Action::Edit) => {
+                    self.flash_warn(DECLARED);
+                }
+                _ => self.flash_warn(BLOCKED),
+            }
         }
         true
-    }
-
-    /// `⏎` or `y` on a row: the machine's Talos spec and status as YAML.
-    pub(super) fn show_talos_vm(&mut self) {
-        let Some(obj) = self.selected_ref() else {
-            return;
-        };
-        let name = obj.metadata.name.clone().unwrap_or_default();
-        let document = json!({
-            "name": name,
-            "node": obj.data["node"],
-            "nodeAddress": obj.data["nodeAddress"],
-            "spec": obj.data["talos"]["spec"],
-            "status": obj.data["talos"]["status"],
-        });
-        let lines = serde_yaml::to_string(&document)
-            .unwrap_or_else(|e| format!("# error: {e}"))
-            .lines()
-            .map(String::from)
-            .collect::<Vec<_>>();
-        self.set_return_mode();
-        self.stop_resource_refresh();
-        self.clear_document_source();
-        self.detail = Scrollable {
-            wrap: self.detail.wrap,
-            title: format!("{name} — Talos VM"),
-            yaml: true,
-            lines: lines.into(),
-            ..Default::default()
-        };
-        self.mode = Mode::Detail;
     }
 }
 
@@ -958,10 +1051,7 @@ mod tests {
             context: Some("prod".into()),
         };
         let nodes = [node("a", "10.0.0.1"), node("b", "fd00::2")];
-        let full: Vec<String> = argv(&target, &nodes, STATUSES)
-            .into_iter()
-            .map(|a| a.into_string().unwrap())
-            .collect();
+        let full = argv(&target, &nodes, STATUSES);
         assert_eq!(
             full,
             [
@@ -974,13 +1064,9 @@ mod tests {
                 "--output=json",
             ]
         );
-        let bare: Vec<OsString> = argv(&Target::default(), &nodes[..1], NODENAMES);
+        let bare = argv(&Target::default(), &nodes[..1], NODENAMES);
         assert_eq!(bare.len(), 5);
-        assert!(
-            !bare
-                .iter()
-                .any(|a| a.to_string_lossy().starts_with("--context"))
-        );
+        assert!(!bare.iter().any(|a| a.starts_with("--context")));
     }
 
     #[test]
@@ -1103,7 +1189,15 @@ mod tests {
                    "cloudInit": {"pool": "vms", "userData": "#cloud-config\npassword: x",
                                  "metaData": ""}}),
         );
-        let row = row(&n, "debian-nginx", Some(&status), Some(&spec));
+        let row = row(
+            &n,
+            "debian-nginx",
+            &Machine {
+                status: Some(&status),
+                spec: Some(&spec),
+                ..Machine::default()
+            },
+        );
         assert_eq!(row.metadata.name.as_deref(), Some("debian-nginx"));
         assert_eq!(row.data["node"], "talos-dq8-bue");
         assert_eq!(row.data["status"], "Running");
@@ -1125,7 +1219,14 @@ mod tests {
     }
 
     fn row_for_spec_only(n: &TalosNode, spec: &Value) -> DynamicObject {
-        row(n, "debian-nginx", None, Some(spec))
+        row(
+            n,
+            "debian-nginx",
+            &Machine {
+                spec: Some(spec),
+                ..Machine::default()
+            },
+        )
     }
 
     #[test]
@@ -1153,18 +1254,77 @@ mod tests {
             record("10.0.0.1", "batch", json!({"cpu": {"count": 4}})),
         ];
         let names = [nodename("10.0.0.1", "a"), nodename("10.0.0.2", "other")];
-        let (rows, warnings) = assemble(&nodes, &statuses, &specs, &names);
+        let disks = [
+            record(
+                "10.0.0.1",
+                "web/system@1",
+                json!({"virtualMachine": "web", "name": "system", "phase": "ready"}),
+            ),
+            record(
+                "10.0.0.2",
+                "db/system@1",
+                json!({"virtualMachine": "db", "name": "system"}),
+            ),
+            record(
+                "10.0.0.1",
+                "gone/system@1",
+                json!({"virtualMachine": "gone", "name": "system"}),
+            ),
+        ];
+        let domains = [record(
+            "10.0.0.1",
+            "web",
+            json!({"powerState": "running", "vCPUs": 1}),
+        )];
+        let overrides = [record(
+            "10.0.0.1",
+            "batch",
+            json!({"powerState": "stopped"}),
+        )];
+        let seeds = [record(
+            "10.0.0.1",
+            "web@abc",
+            json!({"virtualMachine": "web", "phase": "ready"}),
+        )];
+        let (rows, warnings) = assemble(
+            &nodes,
+            &Reads {
+                statuses: &statuses,
+                specs: &specs,
+                names: &names,
+                disks: &disks,
+                domains: &domains,
+                overrides: &overrides,
+                cloud_inits: &seeds,
+            },
+        );
         let keys: Vec<String> = rows.iter().map(key).collect();
         assert_eq!(keys, ["a/batch", "a/web"]);
         assert_eq!(rows[1].data["status"], "Running");
         assert_eq!(rows[1].data["cpu"], "1");
         assert_eq!(rows[0].data["status"], "Unknown");
+        let web = &rows[1].data["talos"];
+        assert_eq!(web["disks"][0]["phase"], "ready");
+        assert_eq!(web["domain"]["powerState"], "running");
+        assert_eq!(web["cloudInit"]["phase"], "ready");
+        assert!(web["powerOverride"].is_null());
+        assert_eq!(
+            rows[0].data["talos"]["powerOverride"]["powerState"],
+            "stopped"
+        );
+        assert_eq!(rows[0].data["talos"]["disks"], json!([]));
         assert_eq!(
             warnings,
             ["10.0.0.2 answered as node other, not b; check [talos] talosconfig and context"]
         );
 
-        let (_, warnings) = assemble(&nodes[2..], &statuses[2..], &[], &[]);
+        let (_, warnings) = assemble(
+            &nodes[2..],
+            &Reads {
+                statuses: &statuses[2..],
+                ..Reads::default()
+            },
+        );
         assert_eq!(
             warnings,
             ["1 resource from nodes that did not confirm their name"]
@@ -1181,6 +1341,7 @@ mod tests {
             }],
             nodes: 1,
             warnings: Vec::new(),
+            target: Target::default(),
         };
         assert_eq!(summary(&snapshot), ("1 VM on 1 Talos node".into(), false));
         snapshot.rows.clear();

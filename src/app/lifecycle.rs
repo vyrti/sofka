@@ -1392,6 +1392,11 @@ impl App {
             Msg::TalosProbe { epoch, result } if epoch == self.context_epoch => {
                 self.receive_talos_probe(result);
             }
+            Msg::TalosPower {
+                epoch,
+                claim,
+                result,
+            } if epoch == self.context_epoch => self.receive_talos_power(claim, result),
             Msg::TalosVms {
                 generation,
                 claim,

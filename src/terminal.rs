@@ -119,6 +119,29 @@ pub async fn suspend_and_run(
     .await?
 }
 
+/// [`suspend_and_run`] with one line printed first, for an interactive command
+/// that shows nothing until the user types (a serial console waits for
+/// Enter). The line is sanitized: it may carry cluster-controlled names.
+pub async fn suspend_and_run_with_banner(
+    terminal: &mut ratatui::DefaultTerminal,
+    argv: &[String],
+    banner: &str,
+    captured: bool,
+    termination: &mut Termination,
+) -> io::Result<()> {
+    if argv.is_empty() {
+        return Ok(());
+    }
+    let banner = crate::diagnostics::printable(banner);
+    suspend_and_await(terminal, captured, termination, async |termination| {
+        let mut stdout = io::stdout();
+        writeln!(stdout, "{banner}")?;
+        stdout.flush()?;
+        run_command_async(argv, termination).await
+    })
+    .await?
+}
+
 /// Run `context`'s exec auth plugin with the TUI suspended so it can prompt,
 /// then hand the outcome to the app, which retries the connection.
 pub async fn authenticate(

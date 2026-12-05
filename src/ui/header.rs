@@ -759,17 +759,25 @@ pub(super) fn header_hints(app: &App) -> Vec<Line<'static>> {
             hint_line(
                 app,
                 &[
-                    (Action::Open, "yaml"),
-                    (Action::RestartOrRefresh, "refresh"),
-                    (Action::Wide, "wide"),
+                    (Action::ShellOrScale, "console"),
+                    (Action::Logs, "serial log"),
+                    (Action::ActionMenu, "power"),
                 ],
             ),
             hint_line(
                 app,
                 &[
+                    (Action::Explain, "explain"),
+                    (Action::Describe, "describe"),
+                    (Action::Open, "yaml"),
+                ],
+            ),
+            hint_line(
+                app,
+                &[
+                    (Action::Node, "node"),
+                    (Action::RestartOrRefresh, "refresh"),
                     (Action::Filter, "filter"),
-                    (Action::Sort, "sort"),
-                    (Action::CopyName, "copy"),
                 ],
             ),
         ],

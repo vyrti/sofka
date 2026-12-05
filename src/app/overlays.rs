@@ -110,6 +110,8 @@ impl App {
             return;
         }
         match action {
+            ConfirmAction::TalosConsole { vm } => self.talos_console(vm),
+            ConfirmAction::TalosPower { op, vms } => self.do_talos_power(op, vms),
             ConfirmAction::Delete {
                 kind,
                 targets,

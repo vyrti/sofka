@@ -318,6 +318,12 @@ impl Mode {
 /// command (exec, edit, port-forward), then resume.
 pub enum Suspend {
     Shell(Vec<String>),
+    /// An interactive console that shows nothing until the user types, so
+    /// `banner` is printed first (a Talos VM's serial console).
+    Console {
+        argv: Vec<String>,
+        banner: String,
+    },
     Recovery {
         argv: Vec<String>,
         failure: Box<CommandFailure>,
@@ -479,6 +485,13 @@ impl Cascade {
 }
 
 enum ConfirmAction {
+    /// Attach to a Talos VM's serial console (`s` on `:vm`).
+    TalosConsole { vm: talos_vms::Vm },
+    /// Start, stop, or reboot Talos VMs (`t` on `:vm`).
+    TalosPower {
+        op: talos_vms::PowerOp,
+        vms: Vec<talos_vms::Vm>,
+    },
     /// One or more `(name, ns)` targets to delete (bulk when marked).
     Delete {
         kind: Kind,
@@ -719,6 +732,11 @@ enum LogSource {
     /// deleted pods and whole namespaces.
     Provider {
         request: crate::providers::LogRequest,
+    },
+    /// A Talos VM's serial log, read with `talosctl logs --kind=vm`.
+    TalosVm {
+        vm: talos_vms::Vm,
+        target: talos_vms::Target,
     },
 }
 
@@ -3100,6 +3118,8 @@ pub struct App {
     pub latest_release: Option<crate::update::Release>,
     update_fetcher: UpdateFetcher,
     helm_runner: HelmRunner,
+    /// Runs `talosctl` power requests; a stub in tests.
+    talos_runner: HelmRunner,
     /// Active column layout for the current view; rebuilt by
     /// [`App::refresh_view_spec`] whenever kind/views/wide change.
     spec: crate::columns::ViewSpec,
@@ -3495,6 +3515,7 @@ impl App {
             latest_release: None,
             update_fetcher: default_update_fetcher,
             helm_runner: std::sync::Arc::new(|argv| Box::pin(actions::run_helm(argv))),
+            talos_runner: std::sync::Arc::new(|argv| Box::pin(talos_vms::run_talosctl(argv))),
             spec: crate::columns::build_spec("", "", None, None, false),
             pinned_columns: None,
             preview: preview::PreviewState::default(),

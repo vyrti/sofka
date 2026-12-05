@@ -772,13 +772,20 @@ impl App {
     /// Title prefix for the `t` action menu popup.
     pub fn action_menu_subject(&self) -> &'static str {
         let kind = self.action_menu_target_kind();
-        if kind.is_some_and(|k| k.ar.plural == "cronjobs") {
+        if kind.is_some_and(Self::is_talos_vm_kind) {
+            "VM power"
+        } else if kind.is_some_and(|k| k.ar.plural == "cronjobs") {
             "CronJob"
         } else if kind.is_some_and(Self::is_argocd_kind) {
             "ArgoCD"
         } else {
             "Flux"
         }
+    }
+
+    /// Whether `kind` is the `:vm` view, whose `t` menu powers VMs.
+    pub(super) fn is_talos_vm_kind(kind: &Kind) -> bool {
+        talos_vms::is_view(&kind.ar.group, &kind.ar.plural, &kind.ar.kind)
     }
 
     /// Whether the current kind is CronJobs, which get their own `t` menu
@@ -794,7 +801,9 @@ impl App {
             return ARGOCD_SELECTIVE_MENU_ITEMS;
         }
         let kind = self.action_menu_target_kind();
-        if kind.is_some_and(|k| k.ar.plural == "cronjobs") {
+        if kind.is_some_and(Self::is_talos_vm_kind) {
+            talos_vms::MENU_ITEMS
+        } else if kind.is_some_and(|k| k.ar.plural == "cronjobs") {
             CRONJOB_MENU_ITEMS
         } else if kind.is_some_and(Self::is_argocd_app_kind) {
             ARGOCD_MENU_ITEMS

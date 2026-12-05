@@ -471,7 +471,9 @@ impl App {
             (Some(Action::Edit), _) => self.request_edit(),
             // k9s: `s` = shell on pods, scale on scalable workloads.
             (Some(Action::ShellOrScale), _) => {
-                if self.kind_plural == "pods" {
+                if self.talos_vms_active() {
+                    self.request_talos_console();
+                } else if self.kind_plural == "pods" {
                     self.request_exec();
                 } else if self.kind_plural == "persistentvolumeclaims" {
                     // A PVC can't scale; `s` shells into the volume instead,
@@ -576,7 +578,9 @@ impl App {
             // ArgoCD ApplicationSet suspend/resume, CronJob trigger/suspend/resume.
             // On pods, `t` is the file-transfer menu (kubectl cp) instead.
             (Some(Action::ActionMenu), _) => {
-                if self.kind_plural == "pods" {
+                if self.talos_vms_active() {
+                    self.request_talos_power_menu();
+                } else if self.kind_plural == "pods" {
                     self.request_transfer();
                 } else {
                     self.request_flux_menu();
@@ -921,7 +925,10 @@ impl App {
             self.flash_warn("api-resources lists kinds: ⏎ opens one, r refreshes discovery");
             return false;
         }
-        if action.acts_on_row() && self.talos_vms_active() {
+        if action.acts_on_row()
+            && self.talos_vms_active()
+            && !matches!(action, PaletteAction::Explain)
+        {
             self.flash_warn(talos_vms::BLOCKED);
             return false;
         }

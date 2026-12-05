@@ -1119,6 +1119,10 @@ impl App {
     /// annotated default container, else every container. For
     /// workloads/services: list matching pods and aggregate all their logs.
     pub(super) fn open_logs(&mut self) {
+        if self.talos_vms_active() {
+            self.open_talos_vm_logs();
+            return;
+        }
         if self.kind_plural == "pods" && !self.marked.is_empty() {
             let pods: Vec<_> = self
                 .rows()
@@ -1590,6 +1594,7 @@ impl App {
                 previous,
             ),
             Some(LogSource::Provider { request }) => self.spawn_provider_logs(request),
+            Some(LogSource::TalosVm { vm, target }) => self.spawn_talos_vm_logs(vm, target),
             None => {}
         }
     }

@@ -138,6 +138,10 @@ impl App {
     /// Describe off-thread using native specialized or generic renderers.
     /// Only the compatibility kubectl path falls back to cached YAML.
     pub(super) fn describe(&mut self) {
+        if self.talos_vms_active() {
+            self.describe_talos_vm();
+            return;
+        }
         self.set_return_mode();
         let Some(obj) = self.selected_ref() else {
             return;
@@ -830,6 +834,10 @@ impl App {
     /// available. Uses the discovered `events` resource, so core/v1 Events are
     /// preferred but events.k8s.io clusters still work.
     pub(super) fn open_events(&mut self) {
+        if self.talos_vms_active() {
+            self.flash_warn("Talos VMs have no Kubernetes events; l shows the serial log");
+            return;
+        }
         let Some(obj) = self.selected_ref() else {
             self.flash_warn("no selection for events");
             return;

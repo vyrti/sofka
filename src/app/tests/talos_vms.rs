@@ -1,5 +1,6 @@
 use super::*;
-use crate::app::talos_vms::{BLOCKED, Snapshot, TalosNode, row};
+use crate::app::talos_vms::{BLOCKED, Machine, Snapshot, TalosNode, row};
+use std::sync::{Arc, Mutex};
 
 fn detected(app: &mut App, result: Result<bool, String>) {
     app.handle_msg(Msg::TalosProbe {
@@ -30,7 +31,24 @@ fn vm(name: &str, stage: &str, power: &str) -> DynamicObject {
         "spec": {"cpu": {"count": 2}, "memory": {"size": 2_147_483_648u64},
                  "cloudInit": {"pool": "vms", "userData": "#cloud-config\npassword: hunter2"}},
     });
-    row(&node, name, Some(&status), Some(&spec))
+    let disk = json!({
+        "node": "10.0.0.1",
+        "metadata": {"id": format!("{name}/system@1")},
+        "spec": {"virtualMachine": name, "name": "system", "phase": "ready"},
+    });
+    let mut spec = spec;
+    spec["spec"]["disks"] = json!([{"name": "system", "size": 1_073_741_824u64,
+                                    "format": "qcow2", "pool": "vms"}]);
+    row(
+        &node,
+        name,
+        &Machine {
+            status: Some(&status),
+            spec: Some(&spec),
+            disks: vec![&disk],
+            ..Machine::default()
+        },
+    )
 }
 
 /// Feed one read through the path the read task takes.
@@ -43,6 +61,10 @@ fn read(app: &mut App, rows: Vec<DynamicObject>, warnings: &[&str]) {
             rows,
             nodes: 1,
             warnings: warnings.iter().map(|w| w.to_string()).collect(),
+            target: crate::app::talos_vms::Target {
+                talosconfig: Some("/home/me/talosconfig".into()),
+                context: Some("prod".into()),
+            },
         }),
     });
 }
@@ -133,14 +155,18 @@ async fn vm_rows_refuse_kubernetes_object_keys_and_read_again_on_r() {
     type_resource_query(&mut app, "vm");
     read(&mut app, vec![vm("web", "ready", "running")], &[]);
 
-    for key in ['d', 'e', 's', 'l'] {
+    for key in ['a', 'f', 'u', 'T', 'E'] {
         app.handle_key(press(KeyCode::Char(key))).unwrap();
-        assert_eq!(app.mode, Mode::Table);
-        assert_eq!(app.flash, BLOCKED);
+        assert_eq!(app.mode, Mode::Table, "{key}");
+        assert_eq!(app.flash, BLOCKED, "{key}");
         assert!(app.flash_err);
     }
+    let declared = "Talos VMs are declared in the machine config: change or remove their VirtualMachineConfig with talosctl";
+    app.handle_key(press(KeyCode::Char('e'))).unwrap();
+    assert_eq!(app.flash, declared);
     app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
-    assert_eq!(app.flash, BLOCKED);
+    assert_eq!(app.flash, declared);
+    assert_eq!(app.mode, Mode::Table);
     assert!(app.pending.is_none());
 
     let generation = app.generation;
@@ -302,4 +328,256 @@ async fn talos_config_follows_the_resolved_config() {
             context: Some("prod".into()),
         }
     );
+}
+
+/// Every `talosctl` power request the app made, recorded instead of run.
+type Ran = Arc<Mutex<Vec<Vec<String>>>>;
+
+/// The `:vm` view with one VM read.
+fn vm_view() -> (App, Receiver<Msg>, Ran) {
+    let (mut app, rx) = talos_app();
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let seen = ran.clone();
+    app.talos_runner = Arc::new(move |argv| {
+        seen.lock().unwrap().push(argv);
+        Box::pin(async { Ok(()) })
+    });
+    type_resource_query(&mut app, "vm");
+    read(&mut app, vec![vm("web", "ready", "running")], &[]);
+    (app, rx, ran)
+}
+
+const BASE: [&str; 4] = [
+    "talosctl",
+    "--talosconfig=/home/me/talosconfig",
+    "--context=prod",
+    "--nodes=10.0.0.1",
+];
+
+fn command(rest: &[&str]) -> Vec<String> {
+    BASE.iter().chain(rest).map(|s| s.to_string()).collect()
+}
+
+#[tokio::test]
+async fn s_attaches_to_the_serial_console_with_a_hint() {
+    let (mut app, _rx, _) = vm_view();
+    app.handle_key(press(KeyCode::Char('s'))).unwrap();
+    match app.pending.take() {
+        Some(Suspend::Console { argv, banner }) => {
+            assert_eq!(argv, command(&["hypervisor", "console", "--", "web"]));
+            assert_eq!(
+                banner,
+                "Serial console of web on talos-1: press Enter for a prompt, Ctrl-] to detach."
+            );
+        }
+        _ => panic!("expected the serial console"),
+    }
+    let journal = app.journal.lines().join("\n");
+    assert!(
+        journal.contains("vm console") && journal.contains("web on talos-1"),
+        "{journal}"
+    );
+}
+
+#[tokio::test]
+async fn the_console_obeys_read_only_mode_and_shell_guardrails() {
+    let (mut app, _rx, _) = vm_view();
+    app.readonly = true;
+    app.handle_key(press(KeyCode::Char('s'))).unwrap();
+    assert!(app.pending.is_none());
+    assert!(app.flash_err);
+
+    let (mut app, _rx, _) = vm_view();
+    app.guardrails = vec![crate::config::Guardrail {
+        actions: vec!["shell".into()],
+        deny: true,
+        reason: Some("no consoles here".into()),
+        ..Default::default()
+    }];
+    app.handle_key(press(KeyCode::Char('s'))).unwrap();
+    assert!(app.pending.is_none());
+    assert!(app.flash.contains("no consoles here"), "{}", app.flash);
+}
+
+#[tokio::test]
+async fn l_follows_the_serial_log() {
+    let (mut app, _rx, _) = vm_view();
+    app.handle_key(press(KeyCode::Char('l'))).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+    assert_eq!(app.logs.view.title, "web — serial log");
+    match &app.logs.source {
+        Some(LogSource::TalosVm { vm, target }) => {
+            assert_eq!(vm.name, "web");
+            assert_eq!(vm.node, "talos-1");
+            assert_eq!(target.context.as_deref(), Some("prod"));
+        }
+        other => panic!("expected the serial log, got {other:?}"),
+    }
+    app.handle_msg(Msg::LogLines {
+        generation: app.log_gen,
+        lines: vec!["debian-nginx login: ".into()],
+    });
+    assert!(
+        app.logs
+            .view
+            .lines
+            .iter()
+            .any(|l| l.contains("debian-nginx login:"))
+    );
+}
+
+#[tokio::test]
+async fn t_offers_power_and_runs_the_choice_after_confirming() {
+    let (mut app, _rx, ran) = vm_view();
+    app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    assert_eq!(app.mode, Mode::FluxMenu);
+    assert_eq!(app.action_menu_subject(), "VM power");
+    assert_eq!(
+        app.action_menu_items(),
+        [
+            "Start",
+            "Stop",
+            "Force stop",
+            "Reboot",
+            "Force reboot",
+            "Cancel"
+        ]
+    );
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Confirm);
+    assert_eq!(
+        app.confirm_label,
+        "Stop web on talos-1? The guest is asked to power off."
+    );
+    assert!(
+        ran.lock().unwrap().is_empty(),
+        "nothing runs before the answer"
+    );
+    app.handle_key(press(KeyCode::Char('y'))).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+    assert_eq!(app.flash, "stopping web…");
+    let claim = current_claim(&app);
+    for _ in 0..50 {
+        if !ran.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *ran.lock().unwrap(),
+        [command(&[
+            "hypervisor",
+            "stop",
+            "--graceful=true",
+            "--",
+            "web"
+        ])]
+    );
+    assert!(app.journal.lines().iter().any(|l| l.contains("vm stop")));
+
+    let generation = app.generation;
+    app.handle_msg(Msg::TalosPower {
+        epoch: app.context_epoch,
+        claim,
+        result: Ok("stop requested for web".into()),
+    });
+    assert!(app.generation > generation, "the VMs are read again");
+    read(&mut app, vec![vm("web", "ready", "stopped")], &[]);
+    assert_eq!(app.flash, "stop requested for web · 1 VM on 1 Talos node");
+}
+
+#[tokio::test]
+async fn starting_needs_no_confirmation_and_failures_are_reported() {
+    let (mut app, _rx, ran) = vm_view();
+    app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+    assert_eq!(app.flash, "starting web…");
+    let claim = current_claim(&app);
+    for _ in 0..50 {
+        if !ran.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *ran.lock().unwrap(),
+        [command(&["hypervisor", "start", "--", "web"])]
+    );
+    app.handle_msg(Msg::TalosPower {
+        epoch: app.context_epoch,
+        claim,
+        result: Err("start failed for web: PermissionDenied".into()),
+    });
+    assert_eq!(app.flash, "start failed for web: PermissionDenied");
+    assert!(app.flash_err);
+}
+
+#[tokio::test]
+async fn power_obeys_read_only_mode_and_its_guardrail() {
+    let (mut app, _rx, _) = vm_view();
+    app.readonly = true;
+    app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+    assert!(app.flash_err);
+
+    let (mut app, _rx, ran) = vm_view();
+    app.guardrails = vec![crate::config::Guardrail {
+        actions: vec!["vm-power".into()],
+        resources: vec!["vm".into()],
+        deny: true,
+        ..Default::default()
+    }];
+    app.handle_key(press(KeyCode::Char('t'))).unwrap();
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+    assert!(app.flash_err, "{}", app.flash);
+    tokio::task::yield_now().await;
+    assert!(ran.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn x_and_d_explain_and_describe_the_vm() {
+    let (mut app, _rx, _) = vm_view();
+    app.handle_key(press(KeyCode::Char('X'))).unwrap();
+    assert_eq!(app.mode, Mode::Explain);
+    assert_eq!(app.explain_title, "web — explain");
+    let findings: Vec<&str> = app.explain_items.iter().map(|f| f.text.as_str()).collect();
+    assert!(findings.contains(&"running, as wanted"), "{findings:?}");
+    assert!(
+        findings.contains(&"system: ready (1.0Gi qcow2)"),
+        "{findings:?}"
+    );
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+
+    type_resource_query(&mut app, "explain");
+    assert_eq!(app.mode, Mode::Explain);
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+
+    app.handle_key(press(KeyCode::Char('d'))).unwrap();
+    assert_eq!(app.mode, Mode::Detail);
+    assert_eq!(app.detail.title, "web — describe");
+    let text = app
+        .detail
+        .lines
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("Node:             talos-1 (10.0.0.1)"),
+        "{text}"
+    );
+    assert!(text.contains("Status:           Running"), "{text}");
+}
+
+#[tokio::test]
+async fn o_opens_the_vms_node() {
+    let (mut app, _rx, _) = vm_view();
+    app.cluster.register_kind("", "Node", "nodes", false);
+    app.handle_key(press(KeyCode::Char('o'))).unwrap();
+    assert_eq!(app.kind_plural, "nodes");
+    assert_eq!(app.fields.as_deref(), Some("metadata.name=talos-1"));
 }
